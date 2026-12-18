@@ -1152,77 +1152,6 @@ fi
 
 
 ##########################################################################
-#                                                                        #
-# PHP 5.x hosting                                                        #
-#                                                                        #
-##########################################################################
-
-with_php5="no"
-AC_ARG_ENABLE(php5, [dnl
-AC_HELP_STRING([--enable-php5(=DIR)], [enable PHP 5.x extension])
-AC_HELP_STRING([--disable-php5], [disable PHP 5.x extension (default)])dnl
-], [
-     case "${enableval}" in
-       yes)	with_php5="yes" ;;
-       no)	with_php5="no" ;;
-       /*)	with_php5="${enableval}" ;;
-       *)	AC_MSG_ERROR(bad value ${enableval} for --enable-php5) ;;
-     esac
-  ],
-  [ with_php5="no" ]
-)
-
-if test "x$with_php5" != "xno"
-then
-    AC_MSG_CHECKING([libphp5 library usability])
-    save_CPPFLAGS="$CPPFLAGS"
-    save_LIBS="$LIBS"
-    old_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
-    case "$with_php5" in
-	yes)
-	   php5_CFLAGS="-lphp5"
-	   php5_LDFLAGS="-lphp5"
-	   ;;
-	*)
-	   php5_CFLAGS="-I$with_php5/include/php/main -I$with_php5/include/php/Zend -I$with_php5/include/php/TSRM -I$with_php5/include/php"
-	   php5_LDFLAGS="-L$with_php5/lib -lphp5"
-	   LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$with_php5/lib"
-	   export LD_LIBRARY_PATH
-	   ;;
-    esac
-    LIBS="$LIBS $php5_LDFLAGS"
-    CPPFLAGS="$CPPFLAGS $php5_CFLAGS"
-    AC_TRY_RUN([
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-#include <php.h>
-int
-main ()
-{
-  return 0;
-}],
-[
- AC_MSG_RESULT(good)
- BUILD_OPTS="$BUILD_OPTS php5"
- AC_DEFINE(_PHP, 1, [PHP])
- with_php5="yes"
-],
-[
- AC_MSG_RESULT([bad. Check config.log for details])
- with_php5="no"
-])
-    LIBS="$save_LIBS"
-    CPPFLAGS="$save_CPPFLAGS"
-    LD_LIBRARY_PATH="$old_LD_LIBRARY_PATH"
-    export LD_LIBRARY_PATH
-fi
-AM_CONDITIONAL(HAVE_PHP5, test "x$with_php5" != "xno" )
-AC_SUBST(php5_CFLAGS)
-AC_SUBST(php5_LDFLAGS)
-
-
-##########################################################################
 ##									##
 ##  Check for XML2 library functions					##
 ##									##
@@ -1481,6 +1410,217 @@ AM_CONDITIONAL(WITH_SHAPEFILEIO, test "x$with_shapefileio" != "xno" )
 AC_SUBST(SHAPEFILEIO_CPPFLAGS)
 AC_SUBST(SHAPEFILEIO_LDFLAGS)
 AC_SUBST(SHAPEFILEIO_LIBS)
+
+
+##########################################################################
+#                                                                        #
+# ONNX Runtime (for onnx plugin)                                         #
+#                                                                        #
+##########################################################################
+
+AC_ARG_ENABLE([onnxruntime],
+  [AS_HELP_STRING([--enable-onnxruntime(=DIR)], [enable the onnx plugin])
+AS_HELP_STRING([--disable-onnxruntime], [disable the onnx plugin (default)])],
+  [
+     case "${enableval}" in
+       yes)	with_onnx="yes" ;;
+       no)	with_onnx="no" ;;
+       /*)	with_onnx="${enableval}" ;;
+       *)	AC_MSG_ERROR([bad value ${enableval} for --enable-onnxruntime]) ;;
+     esac
+  ],
+  [ with_onnx="no" ]
+)
+
+if test "x$with_onnx" != "xno"
+then
+    AC_MSG_CHECKING([ONNX Runtime library usability])
+
+    save_CPPFLAGS="$CPPFLAGS"
+    save_LIBS="$LIBS"
+
+    #  The header is in include/ in the release archives and in
+    #  include/onnxruntime/ after a source (cmake) install, so look in both.
+    #  A directory that does not exist is ignored by the compiler and linker.
+    onnx_subincs="onnxruntime"
+    onnx_pkgconfig="${PKG_CONFIG:-pkg-config}"
+    onnx_libs_from_pc=""
+
+    if test "x$with_onnx" != "xyes"
+    then
+	#  --enable-onnxruntime=DIR: everything comes from DIR
+	ONNXRUNTIME_CFLAGS="-I$with_onnx/include"
+	for onnx_d in $onnx_subincs
+	do
+	    ONNXRUNTIME_CFLAGS="$ONNXRUNTIME_CFLAGS -I$with_onnx/include/$onnx_d"
+	done
+	ONNXRUNTIME_LDFLAGS="-L$with_onnx/lib -L$with_onnx/lib64"
+    elif $onnx_pkgconfig --exists libonnxruntime >/dev/null 2>&1
+    then
+	#  --enable-onnxruntime: use what pkg-config says
+	ONNXRUNTIME_CFLAGS=`$onnx_pkgconfig --cflags libonnxruntime`
+	ONNXRUNTIME_LDFLAGS=`$onnx_pkgconfig --libs-only-L libonnxruntime`
+	onnx_libs_from_pc=`$onnx_pkgconfig --libs-only-l --libs-only-other libonnxruntime`
+    else
+	#  --enable-onnxruntime and no pkg-config data: the default search
+	#  paths of the compiler and the linker, and the usual package
+	#  locations of the headers
+	ONNXRUNTIME_CFLAGS=""
+	for onnx_d in $onnx_subincs
+	do
+	    ONNXRUNTIME_CFLAGS="$ONNXRUNTIME_CFLAGS -I/usr/local/include/$onnx_d -I/usr/include/$onnx_d"
+	done
+	ONNXRUNTIME_LDFLAGS=""
+    fi
+
+    #
+    #  The static archive is C++, so the C++ runtime and the system libraries
+    #  it uses go on the link line; they do no harm with the shared library.
+    #
+    case "$host_os" in
+      darwin*)
+	onnx_syslibs="-lc++ -framework Foundation" ;;
+      linux*)
+	onnx_syslibs="-lstdc++ -lm -ldl -lrt -lpthread" ;;
+      freebsd*)
+	onnx_syslibs="-lc++ -lm -lpthread" ;;
+      *)
+	onnx_syslibs="-lstdc++ -lm -lpthread" ;;
+    esac
+    if test "x$onnx_libs_from_pc" = "x"
+    then
+	onnx_libs_from_pc="-lonnxruntime"
+    fi
+    ONNXRUNTIME_LIBS="$onnx_libs_from_pc $onnx_syslibs"
+
+    #
+    #  With the static archive: keep the abseil, protobuf, re2, ... symbols
+    #  out of the dynamic symbol table of the plugin, so they cannot clash
+    #  with other copies loaded in the same process, and mark the plugin as
+    #  not needing an executable stack (the MLAS assembly objects have no
+    #  .note.GNU-stack section, and glibc 2.41 and newer refuse to dlopen
+    #  such a library).
+    #
+    case "$host_os" in
+      linux*|freebsd*)
+	ONNXRUNTIME_LIBS="-Wl,-z,noexecstack -Wl,--exclude-libs,libonnxruntime.a $ONNXRUNTIME_LIBS" ;;
+    esac
+
+    CPPFLAGS="$CPPFLAGS $ONNXRUNTIME_CFLAGS"
+    LIBS="$LIBS $ONNXRUNTIME_LDFLAGS $ONNXRUNTIME_LIBS"
+
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <onnxruntime_c_api.h>
+]], [[
+  const OrtApi* api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  (void)api;
+]])],
+    [
+      BUILD_OPTS="$BUILD_OPTS onnx"
+      AC_MSG_RESULT([good])
+    ],
+    [
+      AC_MSG_RESULT([bad. Check config.log for details])
+      with_onnx="no"
+      ONNXRUNTIME_CFLAGS=""
+      ONNXRUNTIME_LDFLAGS=""
+      ONNXRUNTIME_LIBS=""
+      AC_MSG_WARN([The onnx plugin will not be built])
+    ])
+
+    LIBS="$save_LIBS"
+    CPPFLAGS="$save_CPPFLAGS"
+fi
+
+AM_CONDITIONAL([WITH_ONNX], [test "x$with_onnx" != "xno"])
+AC_SUBST([ONNXRUNTIME_CFLAGS])
+AC_SUBST([ONNXRUNTIME_LDFLAGS])
+AC_SUBST([ONNXRUNTIME_LIBS])
+
+
+##########################################################################
+#                                                                        #
+# GQL C plugin (gqlc) — Unicode normalization via ICU                  #
+#                                                                        #
+##########################################################################
+AC_ARG_ENABLE(gqlc, [dnl
+AC_HELP_STRING([--enable-gqlc(=DIR)], [enable the gqlc plugin (default)])
+AC_HELP_STRING([--disable-gqlc], [disable the gqlc plugin])dnl
+], [
+     case "${enableval}" in
+       yes)	with_gqlc="yes" ;;
+       no)	with_gqlc="no" ;;
+       /*)	with_gqlc="${enableval}" ;;
+       *)	AC_MSG_ERROR(bad value ${enableval} for --enable-gqlc) ;;
+     esac
+  ],
+  [ with_gqlc="yes" ]
+)
+
+if test "x$with_gqlc" != "xno"
+then
+    AC_MSG_CHECKING([ICU library usability])
+
+    save_CPPFLAGS="$CPPFLAGS"
+    save_LIBS="$LIBS"
+    save_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+
+    if test "x$with_gqlc" = "xyes"
+    then
+	GQLC_CPPFLAGS=""
+	GQLC_LDFLAGS=""
+    else
+        GQLC_CPPFLAGS="-I$with_gqlc/include"
+        GQLC_LDFLAGS="-L$with_gqlc/lib"
+    fi
+    GQLC_LIBS="-licuuc -licui18n"
+
+    CPPFLAGS="$CPPFLAGS $GQLC_CPPFLAGS"
+    LIBS="$LIBS $GQLC_LDFLAGS $GQLC_LIBS"
+
+    LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$with_gqlc/lib"
+    export LD_LIBRARY_PATH
+
+    AC_TRY_RUN([
+#include <stdio.h>
+#include <stdlib.h>
+#include <unicode/utypes.h>
+#include <unicode/unorm.h>
+#include <unicode/ustring.h>
+int
+main ()
+{
+  UErrorCode err = U_ZERO_ERROR;
+  UChar src[4];
+  UChar dst[8];
+  int32_t len;
+
+  u_uastrcpy (src, "caf");
+  unorm_normalize (src, 3, UNORM_NFC, 0, dst, 8, &err);
+  if (U_FAILURE (err))
+    exit (1);
+  exit (0);
+}
+],
+[
+  AC_MSG_RESULT(good.)
+  BUILD_OPTS="$BUILD_OPTS gqlc"
+],
+[
+  AC_MSG_RESULT([bad. Check config.log for details])
+  with_gqlc="no"
+  AC_MSG_WARN([The gqlc plugin will not be built])
+])
+
+    CPPFLAGS="$save_CPPFLAGS"
+    LIBS="$save_LIBS"
+    LD_LIBRARY_PATH="$save_LD_LIBRARY_PATH"
+fi
+
+AM_CONDITIONAL(WITH_GQLC, test "x$with_gqlc" != "xno" )
+AC_SUBST(GQLC_CPPFLAGS)
+AC_SUBST(GQLC_LDFLAGS)
+AC_SUBST(GQLC_LIBS)
 
 
 ##########################################################################
@@ -2812,6 +2952,19 @@ AC_HELP_STRING([--disable-dbpedia-vad], [disable DBpedia vad package (default)])
   [ with_dbpedia_vad="no" ]
 )
 
+AC_ARG_ENABLE(vvec-vad, [dnl
+AC_HELP_STRING([--enable-vvec-vad], [enable VVec vector-index console vad package])
+AC_HELP_STRING([--disable-vvec-vad], [disable VVec vad package (default)])dnl
+], [
+     case "${enableval}" in
+       yes)	with_vvec_vad="yes";;
+       no)	with_vvec_vad="no";;
+       *)	AC_MSG_ERROR(bad value ${enableval} for --enable-vvec-vad) ;;
+     esac
+  ],
+  [ with_vvec_vad="no" ]
+)
+
 AC_ARG_ENABLE(demo-vad, [dnl
 AC_HELP_STRING([--enable-demo-vad], [enable Demo vad package])
 AC_HELP_STRING([--disable-demo-vad], [disable Demo vad package (default)])dnl
@@ -2961,6 +3114,7 @@ then
     with_bpel_vad="$with_all_vad"
     with_conductor_vad="$with_all_vad"
     with_dbpedia_vad="$with_all_vad"
+    with_vvec_vad="$with_all_vad"
     with_demo_vad="$with_all_vad"
     with_fct_vad="$with_all_vad"
     with_isparql_vad="$with_all_vad"
@@ -2976,6 +3130,7 @@ fi
 AM_CONDITIONAL(WITH_BPEL_VAD, test "x$with_bpel_vad" = "xyes")
 AM_CONDITIONAL(WITH_CONDUCTOR_VAD, test "x$with_conductor_vad" = "xyes")
 AM_CONDITIONAL(WITH_DBPEDIA_VAD, test "x$with_dbpedia_vad" = "xyes")
+AM_CONDITIONAL(WITH_VVEC_VAD, test "x$with_vvec_vad" = "xyes")
 AM_CONDITIONAL(WITH_DEMO_VAD, test "x$with_demo_vad" = "xyes")
 AM_CONDITIONAL(WITH_FCT_VAD, test "x$with_fct_vad" = "xyes")
 AM_CONDITIONAL(WITH_ISPARQL_VAD, test "x$with_isparql_vad" = "xyes")
@@ -3311,10 +3466,12 @@ AC_CONFIG_FILES([
 	binsrc/Makefile
 	docsrc/Makefile
 	libsrc/Makefile
+	libsrc/graph/Makefile
 	binsrc/bpel/Makefile
 	binsrc/cached_resources/Makefile
 	binsrc/dav/Makefile
 	binsrc/dbpedia/Makefile
+	binsrc/vvec/Makefile
 	binsrc/driver/Makefile
 	binsrc/fct/Makefile
 	binsrc/graphql/Makefile
@@ -3324,11 +3481,12 @@ AC_CONFIG_FILES([
 	binsrc/hosting/mono/tests/Makefile
 	binsrc/hosting/geos/Makefile
 	binsrc/hosting/perl/Makefile
-	binsrc/hosting/php/Makefile
 	binsrc/hosting/proj4/Makefile
 	binsrc/hosting/python/Makefile
 	binsrc/hosting/ruby/Makefile
 	binsrc/hosting/shapefileio/Makefile
+	binsrc/hosting/onnx/Makefile
+	binsrc/hosting/gqlc/Makefile
 	binsrc/isparql/Makefile
 	binsrc/jena/Makefile
 	binsrc/jena2/Makefile
@@ -3408,6 +3566,7 @@ AC_CONFIG_FILES([
 	libsrc/Thread/Makefile
 	libsrc/Tidy/Makefile
 	libsrc/util/Makefile
+	libsrc/vvec/Makefile
 	libsrc/Wi/Makefile
 	libsrc/Xml.new/Makefile
 	libsrc/zlib/Makefile

@@ -281,6 +281,8 @@ long  tft_random_seek;
 long  tft_seq_seek;
 
 extern int dbf_explain_level;
+extern int32 enable_sparql_count_distinct_dt;
+extern int32 enable_sparql_sample_min;
 long  prof_on;
 long  prof_stat_table;
 time_msec_t prof_start_time;
@@ -341,6 +343,8 @@ long dbf_2pc_prepare_wait; /* wait this many msec between prepare and commit */
 long dbf_2pc_wait; /* wait this many msec after each 2pc message or log write */
 long dbf_branch_transact_wait; /* wait this many msec onn cluster branch before doing rollback, prepare or commit */
 long dbf_clop_enter_wait;
+long dbf_vvec_upsert_wait; /* msec between linking a new vector node and writing its hidden row */
+long dbf_vvec_probe_wait; /* msec between finding no hidden row and taking the vector writer mutex */
 long dbf_cl_skip_wait_notify;
 long dbf_cpt_rb;
 long dbf_cl_blob_autosend_limit = 2000000;
@@ -411,6 +415,7 @@ extern size_t cha_max_gb_bytes;
 extern int64 chash_space_avail;
 extern int chash_per_query_pct;
 extern int enable_chash_gb;
+extern int enable_ro2sq_late_complete;
 extern int64 chash_mempool_size_limit;
 extern int64 chash_mempool_size_max_used;
 extern long tc_slow_temp_insert;
@@ -2200,6 +2205,8 @@ stat_desc_t dbf_descs [] =
     SD_DEF_I32 (dbf_no_atomic, "dbf_no_atomic"),
     SD_DEF_L   (txn_after_image_limit, "txn_after_image_limit"),
     SD_DEF_L   (dbf_clop_enter_wait, "dbf_clop_enter_wait"),
+    SD_DEF_L   (dbf_vvec_upsert_wait, "dbf_vvec_upsert_wait"),
+    SD_DEF_L   (dbf_vvec_probe_wait, "dbf_vvec_probe_wait"),
     SD_DEF_L   (dbf_cl_skip_wait_notify, "dbf_cl_skip_wait_notify"),
     SD_DEF_L   (dbf_cpt_rb, "dbf_cpt_rb"),
     SD_DEF_I32 (cl_no_auto_remove, "cl_no_auto_remove"),
@@ -2279,6 +2286,7 @@ stat_desc_t dbf_descs [] =
     SD_DEF_I64 (chash_space_avail, "chash_space_avail"),
     SD_DEF_I32 (chash_per_query_pct, "chash_per_query_pct"),
     SD_DEF_I32 (enable_chash_gb, "enable_chash_gb"),
+    SD_DEF_I32 (enable_ro2sq_late_complete, "enable_ro2sq_late_complete"),
     SD_DEF_I64 (chash_mempool_size_limit, "chash_mempool_size_limit"),
     SD_DEF_I32 (enable_ksp_fast, "enable_ksp_fast"),
     SD_DEF_I32 (enable_ac, "enable_ac"),
@@ -2332,6 +2340,8 @@ stat_desc_t dbf_descs [] =
     SD_DEF_I32 (enable_no_free, "enable_no_free"),
 #endif
     SD_DEF_I32 (enable_rdf_box_const, "enable_rdf_box_const"),
+    SD_DEF_I32 (enable_sparql_count_distinct_dt, "enable_sparql_count_distinct_dt"),
+    SD_DEF_I32 (enable_sparql_sample_min, "enable_sparql_sample_min"),
     SD_DEF_I32 (rdf_rpid64_mode, "rdf_rpid64_mode"),
     SD_DEF_I32 (xte_use_mhash, "xte_use_mhash"),
     SD_DEF_I32 (rdf_geo_use_wkt, "rdf_geo_use_wkt"),
@@ -4323,6 +4333,24 @@ srv_collect_inx_page_stats (it_cursor_t * it, buffer_desc_t * buf, dk_hash_t *ht
 }
 
 
+/* A vector index has no rows: its HNSW graph is reported as blob pages. */
+static void
+srv_collect_vec_page_stats (buffer_desc_t * buf, dk_hash_t * ht)
+{
+  dbe_key_t * key = sch_id_to_key (wi_inst.wi_schema, LONG_REF (buf->bd_buffer + DP_KEY_ID));
+  key_info_t * ki;
+  if (!key)
+    return;
+  ki = key_ki (key, ht, buf->bd_page);
+  /* key_ki () starts an entry at ki_pages = 1, which is right for the arms that
+     create one while looking at a row page and count up from there.  This key
+     has no rows, so assign rather than decrement: this runs once per graph page
+     and a -- would take it negative on the second. */
+  ki->ki_pages = 0;
+  ki->ki_blob_pages++;
+}
+
+
 static caddr_t
 srv_collect_inx_space_stats (caddr_t *err_ret, query_instance_t *qi)
 {
@@ -4396,6 +4424,8 @@ srv_collect_inx_space_stats (caddr_t *err_ret, query_instance_t *qi)
 			}
 		      else if (DPF_COLUMN == SHORT_REF (buf->bd_buffer + DP_FLAGS))
 			srv_collect_col_page_stats (buf, ht);
+		      else if (DPF_VEC == SHORT_REF (buf->bd_buffer + DP_FLAGS))
+			srv_collect_vec_page_stats (buf, ht);
 		    }
 		    }
 		}

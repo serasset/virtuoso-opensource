@@ -2029,7 +2029,7 @@ convert_dt:
 	  if (ins_itc)
 	    {
 	      caddr_t dt_box = box_copy (data);
-	      dt_date_round ((char *) dt_box);
+	      dt_to_col_dtp ((char *) dt_box, DV_DATE);
 	      ITC_SEARCH_PARAM (ins_itc, dt_box);
 	      ITC_OWNS_PARAM (ins_itc, dt_box);
 	    }
@@ -2042,10 +2042,7 @@ convert_dt:
       if (ins_itc)
 	{
 	  caddr_t dt_box = box_copy (data);
-	        /*DT_SET_FRACTION (dt_box, 0);*/
-	  if (DV_TIME == cl->cl_sqt.sqt_dtp)
-	    DT_SET_DAY (dt_box, DAY_ZERO);
-          SET_DT_TYPE_BY_DTP (dt_box, cl->cl_sqt.sqt_col_dtp);
+	  dt_to_col_dtp ((char *) dt_box, cl->cl_sqt.sqt_col_dtp);
           ITC_SEARCH_PARAM (ins_itc, dt_box);
 	  ITC_OWNS_PARAM (ins_itc, dt_box);
 	}
@@ -2529,6 +2526,8 @@ key_insert (insert_node_t * ins, caddr_t * qst, it_cursor_t * it, ins_key_t * ik
   dbe_key_t * key = ik->ik_key;
   query_instance_t * qi = (query_instance_t *) qst;
   QI_CHECK_STACK (qi, &qst, INS_STACK_MARGIN);
+  if (vvec_key_p (key))
+    return DVC_LESS;
   cl_enlist_ck (it, NULL);
   memset (&rd, 0, sizeof (row_delta_t));
   rd.rd_allocated = RD_AUTO;
@@ -3138,4 +3137,3 @@ __get_column_name (oid_t col_id, dbe_key_t *key)
 #define IS_TIME_DTP(d) \
 	(d == DV_TIMESTAMP_OBJ || d == DV_TIMESTAMP || d == DV_DATE || \
 	 d == DV_TIME || d == DV_DATETIME)
-

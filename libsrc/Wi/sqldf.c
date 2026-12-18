@@ -46,7 +46,9 @@
 #include "remote.h"
 #include "sqlrcomp.h"
 #include "sqloinv.h"
+#include "wifn.h"
 #include "mhash.h"
+#include "rdfinf.h"
 
 
 
@@ -97,6 +99,407 @@ int
 st_hashcmp (char *x, char *y)
 {
   return box_equal (*(caddr_t *) x, *(caddr_t *) y);
+}
+
+
+static int
+sqlo_vvec_metric_string_p (ST * tree)
+{
+  if (!IS_BOX_POINTER (tree))
+    return 0;
+  switch (DV_TYPE_OF (tree))
+    {
+    case DV_STRING:
+    case DV_C_STRING:
+    case DV_SYMBOL:
+    case DV_UNAME:
+      return 1;
+    default:
+      return 0;
+    }
+}
+
+
+static void
+sqlo_rewrite_vector_distance_call (sqlo_t * so, ST * tree)
+{
+  ST ** args;
+  op_table_t * ot;
+  dbe_key_t * chosen_key = NULL;
+  const char * chosen_pk_name = NULL;
+  int source_matches = 0;
+  int metric_matches = 0;
+  int metric_filter = 0;
+  dbe_column_t * pk_col;
+  ST * pk_ref;
+  ST ** new_params;
+  ST * query_arg;
+
+  if (!tree || !ST_P (tree, CALL_STMT))
+    return;
+  if (DV_ARRAY_OF_POINTER == DV_TYPE_OF (tree->_.call.name))
+    return;
+  if (!sqlo_vvec_metric_string_p ((ST *) tree->_.call.name))
+    return;
+  if (0 != stricmp ((char *) tree->_.call.name, "VECTOR_DISTANCE"))
+    return;
+  args = tree->_.call.params;
+  if (BOX_ELEMENTS_0 (args) < 2 || BOX_ELEMENTS (args) > 3)
+    return;
+  if (!ST_COLUMN (args[0], COL_DOTTED) || STAR == args[0]->_.col_ref.name)
+    return;
+  if (!args[0]->_.col_ref.prefix)
+    return;
+
+  ot = sqlo_cname_ot_1 (so, args[0]->_.col_ref.prefix, 0);
+  if (!ot || !ot->ot_table)
+    return;
+  if (BOX_ELEMENTS (args) > 2 && sqlo_vvec_metric_string_p (args[2]))
+    metric_filter = vvec_parse_metric ((char *) args[2]);
+
+  DO_SET (dbe_key_t *, key, &ot->ot_table->tb_keys)
+    {
+      const char * pk_name = NULL;
+      int key_metric = 0;
+      if (!vvec_key_source_match (key, args[0]->_.col_ref.name, &pk_name, &key_metric))
+	continue;
+      source_matches++;
+      if (!chosen_key)
+	{
+	  chosen_key = key;
+	  chosen_pk_name = pk_name;
+	}
+      if (metric_filter && key_metric == metric_filter)
+	{
+	  metric_matches++;
+	  chosen_key = key;
+	  chosen_pk_name = pk_name;
+	}
+    }
+  END_DO_SET ();
+
+  if (!source_matches)
+    {
+      if (sqlo_vvec_require_ann_for_client (sqlc_client ()))
+	sqlc_error (so->so_sc->sc_cc, "42000",
+	    "No vector index on %.300s.%.300s; VECTOR_DISTANCE requires a vector-typed column with an ANN index when sqlo_vvec_require_ann is enabled.",
+	    ot->ot_table->tb_name, args[0]->_.col_ref.name);
+      return;
+    }
+  if (source_matches > 1)
+    {
+      if (metric_filter)
+	{
+	  if (!metric_matches)
+	    sqlc_error (so->so_sc->sc_cc, "42000",
+		"VECTOR_DISTANCE on %.300s.%.300s has no vector index using metric %.300s.",
+		ot->ot_table->tb_name, args[0]->_.col_ref.name, (char *) args[2]);
+	  if (metric_matches > 1)
+	    sqlc_error (so->so_sc->sc_cc, "42000",
+		"VECTOR_DISTANCE on %.300s.%.300s is ambiguous because multiple vector indexes use metric %.300s.",
+		ot->ot_table->tb_name, args[0]->_.col_ref.name, (char *) args[2]);
+	}
+      else
+	sqlc_error (so->so_sc->sc_cc, "42000",
+	    "VECTOR_DISTANCE on %.300s.%.300s is ambiguous because multiple vector indexes cover that column.",
+	    ot->ot_table->tb_name, args[0]->_.col_ref.name);
+    }
+  if (!chosen_key || !chosen_pk_name || !tb_name_to_column (ot->ot_table, (char *) chosen_pk_name))
+    sqlc_error (so->so_sc->sc_cc, "42000",
+	"Vector index %.300s has incomplete source/pk metadata.", chosen_key ? chosen_key->key_name : "<unknown>");
+  if (sqlo_vvec_require_ann_for_client (sqlc_client ()))
+    return;
+  query_arg = args[1];
+  if (IS_BOX_POINTER (query_arg) && DV_STRING == DV_TYPE_OF (query_arg))
+    query_arg = (ST *) t_listst (3, CALL_STMT,
+	t_sqlp_box_id_upcase ("__VEC_INDEX_QUERY_TEXT_VECTOR"),
+	t_list (2, t_box_dv_short_string (chosen_key->key_name), query_arg));
+  pk_col = tb_name_to_column (ot->ot_table, (char *) chosen_pk_name);
+  pk_ref = (ST *) t_listst (3, COL_DOTTED,
+      args[0]->_.col_ref.prefix ? t_box_copy (args[0]->_.col_ref.prefix) : (caddr_t) NULL,
+      t_box_string (pk_col->col_name));
+  if (BOX_ELEMENTS (args) > 2)
+    new_params = (ST **) t_list (4,
+	t_box_dv_short_string (chosen_key->key_name),
+	pk_ref,
+	query_arg,
+	args[2]);
+  else
+    new_params = (ST **) t_list (3,
+	t_box_dv_short_string (chosen_key->key_name),
+	pk_ref,
+	query_arg);
+  tree->_.call.name = t_sqlp_box_id_upcase ("__VEC_INDEX_ROW_DISTANCE");
+  tree->_.call.params = new_params;
+}
+
+
+/* How many candidates a leading ANN has to produce to answer an X_SIMILAR
+   predicate on ot, or NULL when the query states no bound.
+
+   The bound is the enclosing SELECT's TOP.  A leading ANN with k = TOP n is
+   sound even though the predicate is a threshold rather than a rank: the
+   index returns candidates in descending similarity, so if fewer than n of
+   them clear the threshold then fewer than n rows in the table clear it, and
+   the shortfall is the true answer rather than a truncation.
+
+   With no TOP the query is asking for every row above the threshold, which no
+   k can bound; the caller must then leave the filter/rerank plan in place.
+   Answering that with an arbitrary k -- it used to be a hardcoded 10 -- gives
+   wrong results silently: "select count (*) ... where X_SIMILAR (c, q) > 0.6"
+   returned 10 on a table with 60 matching rows.
+
+   ot_super is the ot's enclosing dt and is set in sqlo_df_from, before any
+   predicate is processed.  Requiring it to be the dt being compiled keeps a
+   correlated X_SIMILAR on an outer table from picking up the inner query's
+   TOP.  */
+static ST *
+sqlo_vvec_top_k_arg (sqlo_t * so, op_table_t * ot)
+{
+  op_table_t * dt_ot = so->so_this_dt;
+  ST * top_exp;
+  if (!dt_ot || !dt_ot->ot_dt || !ST_P (dt_ot->ot_dt, SELECT_STMT))
+    return NULL;
+  if (ot->ot_super != dt_ot)
+    return NULL;
+  top_exp = SEL_TOP (dt_ot->ot_dt);
+  if (!top_exp || !top_exp->_.top.exp)
+    return NULL;
+  /* top.exp is how many rows the source has to yield, offset included, which
+     is what the ORDER BY VECTOR_DISTANCE path uses for its k as well. */
+  return top_exp->_.top.exp;
+}
+
+
+/* M4: Rewrite X_SIMILAR(col, query_vec [, k]) calls to use vector index
+ *
+ * X_SIMILAR returns a similarity score in [0, 1] where 1 is identical.
+ * This function detects X_SIMILAR calls on vector-indexed columns and
+ * sets up the ANN search parameters in the enclosing op_table_t.
+ *
+ * X_SIMILAR(col, vec, k) > threshold is rewritten to use ANN search
+ * with k candidates, filtered by the threshold.
+ */
+static void
+sqlo_rewrite_x_similar_call (sqlo_t * so, ST * tree)
+{
+  ST ** args;
+  op_table_t * ot;
+  dbe_key_t * chosen_key = NULL;
+  const char * chosen_pk_name = NULL;
+  int source_matches = 0;
+  int metric_matches = 0;
+  int metric_filter = 0;
+  ST * metric_arg = NULL;
+  dbe_column_t * pk_col;
+  ST * pk_ref;
+  ST ** new_params;
+  ST * query_arg;
+
+  if (!tree || !ST_P (tree, CALL_STMT))
+    return;
+  if (DV_ARRAY_OF_POINTER == DV_TYPE_OF (tree->_.call.name))
+    return;
+  if (0 != stricmp ((char *) tree->_.call.name, "X_SIMILAR"))
+    return;
+
+  args = tree->_.call.params;
+  /* X_SIMILAR(col, vec [, k [, metric]]) - 2 to 4 args */
+  if (BOX_ELEMENTS_0 (args) < 2 || BOX_ELEMENTS (args) > 4)
+    return;
+  if (!ST_COLUMN (args[0], COL_DOTTED) || STAR == args[0]->_.col_ref.name)
+    return;
+  if (!args[0]->_.col_ref.prefix)
+    return;
+
+  ot = sqlo_cname_ot_1 (so, args[0]->_.col_ref.prefix, 0);
+  if (!ot || !ot->ot_table)
+    return;
+
+  /* X_SIMILAR(vector, vector [, metric]) uses the third argument as metric.
+   * Older phase-2 drafts also allowed a k argument before metric for an ANN
+   * predicate path; keep accepting it but only route the metric to row scoring. */
+  if (BOX_ELEMENTS (args) > 2 && sqlo_vvec_metric_string_p (args[2]))
+    metric_arg = args[2];
+  else if (BOX_ELEMENTS (args) > 3 && sqlo_vvec_metric_string_p (args[3]))
+    metric_arg = args[3];
+  if (metric_arg)
+    metric_filter = vvec_parse_metric ((char *) metric_arg);
+
+  /* Find matching vector index */
+  DO_SET (dbe_key_t *, key, &ot->ot_table->tb_keys)
+    {
+      const char * pk_name = NULL;
+      int key_metric = 0;
+      if (!vvec_key_source_match (key, args[0]->_.col_ref.name, &pk_name, &key_metric))
+	continue;
+      source_matches++;
+      if (!chosen_key)
+	{
+	  chosen_key = key;
+	  chosen_pk_name = pk_name;
+	}
+      if (metric_filter && key_metric == metric_filter)
+	{
+	  metric_matches++;
+	  chosen_key = key;
+	  chosen_pk_name = pk_name;
+	}
+    }
+  END_DO_SET ();
+
+  if (!source_matches)
+    {
+      if (IS_BOX_POINTER (args[1]) && DV_STRING == DV_TYPE_OF (args[1]))
+	sqlc_error (so->so_sc->sc_cc, "42000",
+	    "No vector index on %.300s.%.300s; X_SIMILAR text query requires a vector index with a bound embedding model.",
+	    ot->ot_table->tb_name, args[0]->_.col_ref.name);
+      if (sqlo_vvec_require_ann_for_client (sqlc_client ()))
+	sqlc_error (so->so_sc->sc_cc, "42000",
+	    "No vector index on %.300s.%.300s; X_SIMILAR requires a vector-typed column with an ANN index when sqlo_vvec_require_ann is enabled.",
+	    ot->ot_table->tb_name, args[0]->_.col_ref.name);
+      return; /* No vector index on this column - will use scalar path */
+    }
+
+  if (source_matches > 1)
+    {
+      if (metric_filter)
+	{
+	  if (!metric_matches)
+	    sqlc_error (so->so_sc->sc_cc, "42000",
+		"X_SIMILAR on %.300s.%.300s has no vector index using metric %.300s.",
+		ot->ot_table->tb_name, args[0]->_.col_ref.name, metric_arg ? (char *) metric_arg : "<unknown>");
+	  if (metric_matches > 1)
+	    sqlc_error (so->so_sc->sc_cc, "42000",
+		"X_SIMILAR on %.300s.%.300s is ambiguous because multiple vector indexes use metric %.300s.",
+		ot->ot_table->tb_name, args[0]->_.col_ref.name, metric_arg ? (char *) metric_arg : "<unknown>");
+	}
+      else
+	sqlc_error (so->so_sc->sc_cc, "42000",
+	    "X_SIMILAR on %.300s.%.300s is ambiguous because multiple vector indexes cover that column.",
+	    ot->ot_table->tb_name, args[0]->_.col_ref.name);
+    }
+
+  if (!chosen_key || !chosen_pk_name || !tb_name_to_column (ot->ot_table, (char *) chosen_pk_name))
+    sqlc_error (so->so_sc->sc_cc, "42000",
+	"Vector index %.300s has incomplete source/pk metadata.", chosen_key ? chosen_key->key_name : "<unknown>");
+  query_arg = args[1];
+  if (IS_BOX_POINTER (query_arg) && DV_STRING == DV_TYPE_OF (query_arg))
+    query_arg = (ST *) t_listst (3, CALL_STMT,
+	t_sqlp_box_id_upcase ("__VEC_INDEX_QUERY_TEXT_VECTOR"),
+	t_list (2, t_box_dv_short_string (chosen_key->key_name), query_arg));
+  pk_col = tb_name_to_column (ot->ot_table, (char *) chosen_pk_name);
+  /* Filter/rerank vs leading-ANN choice (vision Phase 6.2/6.3).  FILTER mode
+     suppresses the leading ANN path so the scalar __VEC_INDEX_ROW_SIMILARITY plan
+     stands: the other predicates filter first and the survivors are reranked by
+     row similarity -- the complete result set, not a top-k ANN slice.  AUTO and
+     ANN keep the leading ANN path here (AUTO's cost-based suppression is added
+     separately). */
+  {
+  int filter_mode = sqlo_vvec_filter_mode_for_client (sqlc_client ());
+  ST * k_arg = NULL;
+  /* An explicit third argument is the caller's own k; otherwise the enclosing
+     TOP is the bound.  No bound at all means the leading ANN cannot answer the
+     predicate (see sqlo_vvec_top_k_arg), so the plan below is not built and
+     the scalar __VEC_INDEX_ROW_SIMILARITY rewrite below stands -- the same
+     filter/rerank plan FILTER mode forces, which returns the whole result. */
+  if (BOX_ELEMENTS (args) > 2 && !sqlo_vvec_metric_string_p (args[2]))
+    k_arg = args[2];
+  if (!k_arg)
+    k_arg = sqlo_vvec_top_k_arg (so, ot);
+  /* SIMILARITY/DISTANCE (sqlo_implied_columns_of_x_similar, sqlo.c) only ever
+     get a value from vvec_search_node's own leading-ANN search -- there is no
+     other producer for them.  can_lead_ann is the exact gate below, evaluated
+     once so this check can never drift out of sync with it (a hand-picked
+     subset of these conditions, like "just check k_arg", misses real cases --
+     e.g. X_SIMILAR() used bare with no comparison gets an implicit test
+     wrapped around it that leaves so_is_top_and false even with an explicit
+     k). Catch every way leading ANN won't happen here, with a real error,
+     rather than let a downstream reference to an ssl nothing ever assigns
+     crash with the internal, non-actionable VECSL "ssl refd before set".
+     (A secondary predicate/PK predicate on this table is *not* one of those
+     ways: sqlo_tb_col_preds, at table placement, folds it into an after-test
+     that runs on the ANN candidates instead of cancelling ANN, so it's
+     deliberately not part of this gate.) */
+  {
+  int can_lead_ann = (VVEC_FILTER_MODE_FILTER != filter_mode && k_arg
+      && so->so_is_top_and && ot->ot_dfe && DFE_TABLE == ot->ot_dfe->dfe_type
+      && !ot->ot_vec_index);
+  if ((ot->ot_vec_similarity || ot->ot_vec_distance) && !can_lead_ann)
+    sqlc_error (so->so_sc->sc_cc, "42000",
+	"SIMILARITY/DISTANCE on %.300s.%.300s require a bounded leading-ANN search: "
+	"add TOP n or LIMIT n to the query, pass an explicit k as X_SIMILAR's third argument, "
+	"don't set sqlo_vvec_filter_mode(1) (FILTER) for this session, use X_SIMILAR(...) as a "
+	"direct comparison (X_SIMILAR(...) > threshold) rather than bare, and make sure it isn't "
+	"combined with another predicate on the same table via AND.",
+	ot->ot_table->tb_name, args[0]->_.col_ref.name);
+  if (can_lead_ann)
+    {
+      float ann_rows = 0;
+      float ann_cost = 0;
+      /* Cost with the k actually asked for.  A non-constant k (a parameter,
+	 say) is costed the way sqlo_select_top_cnt guesses a non-constant
+	 TOP. */
+      int k_est = (DV_LONG_INT == DV_TYPE_OF (k_arg)) ? (int) unbox ((box_t) k_arg) : 200;
+      if (k_est < 1)
+	k_est = 1;
+      ot->ot_vec_index = chosen_key;
+      /* Keep exactly one query representation on the ANN node: raw text for
+	 model-backed indexes, otherwise an already supplied vector expression. */
+      if (IS_BOX_POINTER (args[1]) && DV_STRING == DV_TYPE_OF (args[1]))
+	{
+	  ot->ot_vec_query = NULL;
+	  ot->ot_vec_query_text = args[1];
+	}
+      else
+	{
+	  ot->ot_vec_query = query_arg;
+	  ot->ot_vec_query_text = NULL;
+	}
+      /* Keep the selected ANN predicate's fallback call free of the embedding
+	 wrapper while its DFE is built.  Otherwise the wrapper is classified as
+	 an invariant and emitted into outer Precode before codegen can replace
+	 the predicate with the ANN node's SIMILARITY output.  If table placement
+	 later cancels ANN, sqlo_tb_col_preds restores the wrapper. */
+      if (ot->ot_vec_query_text)
+	query_arg = args[1];
+      ot->ot_vec_k = k_arg;
+      ot->ot_vec_ef_search = NULL;
+      ot->ot_order_dir = ORDER_ASC;
+      ot->ot_dfe->_.table.is_vec_order = 1;
+      ot->ot_dfe->_.table.is_oby_order = 0;
+      if (vvec_ann_cost (chosen_key, k_est, k_est, &ann_rows, &ann_cost))
+	{
+	  ot->ot_dfe->dfe_arity = ann_rows;
+	  ot->ot_dfe->dfe_unit = ann_cost;
+	}
+      /* Recorded for sqlg_vvec_search_node (codegen time) to rewrite to
+	 ot_vec_similarity -- but ONLY from there, never from here or from
+	 table placement: this tentative choice can still be dropped if a
+	 secondary predicate/PK-eq shows up (see the ot_vec_index reset in
+	 sqlo_tb_col_preds), and sqlg_vvec_search_node simply never runs in
+	 that case, leaving this call safely untouched in its plain
+	 __VEC_INDEX_ROW_SIMILARITY form. */
+      t_set_push (&ot->ot_vec_row_calls, (void *) tree);
+    }
+  }
+  }
+  pk_ref = (ST *) t_listst (3, COL_DOTTED,
+      args[0]->_.col_ref.prefix ? t_box_copy (args[0]->_.col_ref.prefix) : (caddr_t) NULL,
+      t_box_string (pk_col->col_name));
+  if (metric_arg)
+    new_params = (ST **) t_list (4,
+	t_box_dv_short_string (chosen_key->key_name),
+	pk_ref,
+	query_arg,
+	metric_arg);
+  else
+    new_params = (ST **) t_list (3,
+	t_box_dv_short_string (chosen_key->key_name),
+	pk_ref,
+	query_arg);
+  tree->_.call.name = t_sqlp_box_id_upcase ("__VEC_INDEX_ROW_SIMILARITY");
+  tree->_.call.params = new_params;
 }
 
 
@@ -626,8 +1029,13 @@ sqlo_is_contains_out_col (sqlo_t *so, df_elt_t *dfe, op_table_t *ot)
   if (dfe->_.col.vc &&
       (ot->ot_xpath_value == dfe->_.col.vc ||
        ot->ot_text_score == dfe->_.col.vc ||
+       ot->ot_text_distance == dfe->_.col.vc ||
+       ot->ot_text_similarity == dfe->_.col.vc ||
        ot->ot_attr_range_out == dfe->_.col.vc ||
        ot->ot_main_range_out == dfe->_.col.vc))
+    return 1;
+  if (dfe->_.col.vc && ot->ot_vec_rdf_key
+      && (ot->ot_vec_similarity == dfe->_.col.vc || ot->ot_vec_distance == dfe->_.col.vc))
     return 1;
   DO_BOX (op_virt_col_t *, vc, inx, ot->ot_text_offband)
     {
@@ -1025,10 +1433,13 @@ sqlo_df (sqlo_t * so, ST * tree)
     case CALL_STMT:
       {
 	df_elt_t * f = NULL;
-	df_elt_t * dfe = sqlo_new_dfe (so, DFE_CALL, tree);
+	df_elt_t * dfe;
 	dk_set_t deps = NULL;
 	int inx;
 	int was_top = so->so_is_top_and;
+	sqlo_rewrite_vector_distance_call (so, tree);
+	sqlo_rewrite_x_similar_call (so, tree);
+	dfe = sqlo_new_dfe (so, DFE_CALL, tree);
 	so->so_is_top_and = 0;
 	if (DV_ARRAY_OF_POINTER == DV_TYPE_OF (tree->_.call.name) && BOX_ELEMENTS (tree->_.call.name) == 1)
 	  f = sqlo_df (so, ((ST **) tree->_.call.name)[0]);
@@ -1407,7 +1818,15 @@ sqlo_dt_nth_col (sqlo_t * so, df_elt_t * super, df_elt_t * dt_dfe, int inx, df_e
 	  dt_dfe->_.sub.dt_out[inx] = exp;
 	  /* GK: done because the dts are already unplaced, but may be in the deps part of the exp */
 	  sqlo_dfe_set_dt_exps_is_placed (so, dt_dfe->_.sub.ot, 1);
-	  sqlo_place_exp (so, dt_dfe, exp);
+	  if (exp && sqlo_is_oby_key_completion (dt_dfe->_.sub.ot, exp))
+	    {
+	      int old_mode = so->so_place_code_forr_cond;
+	      so->so_place_code_forr_cond = 1;
+	      sqlo_place_exp (so, dt_dfe, exp);
+	      so->so_place_code_forr_cond = old_mode;
+	    }
+	  else
+	    sqlo_place_exp (so, dt_dfe, exp);
 	  sqlo_dfe_set_dt_exps_is_placed (so, dt_dfe->_.sub.ot, 0);
 	  if (exp)
 	    {
@@ -1578,6 +1997,8 @@ sqlo_place_col (sqlo_t * so, df_elt_t * super, df_elt_t * dfe)
 	  dfe->_.col.is_fixed = 0;
 	  if (!dfe->_.col.vc)
 	    t_set_push (&tb_dfe->_.table.out_cols, (void*) dfe);
+	  else if (HR_REF == tb_dfe->_.table.hash_role)
+	    t_set_pushnew (&tb_dfe->_.table.vc_out_cols, (void*) dfe);
 	  tb_dfe->dfe_unit = 0;
 	  sqlo_rdf_col_card (so, tb_dfe, dfe);
 	  if (HR_REF == tb_dfe->_.table.hash_role)
@@ -2776,7 +3197,7 @@ next_pred:;
       return copy;
     }
   if (!IS_BOX_POINTER (tb_dfe->dfe_super->dfe_locus)
-      && !(ST_P (ot->ot_dt, SELECT_STMT) && (sel_has_top (ot->ot_dt) || sel_n_breakup (ot->ot_dt))))
+      && !(ST_P (ot->ot_dt, SELECT_STMT) && (sel_has_top (ot->ot_dt) || sel_n_breakup (ot->ot_dt) || SEL_HAS_GROUPING_SETS (ot->ot_dt))))
     {
       caddr_t cc_key = NULL;
       int can_cache = 1;
@@ -3166,20 +3587,73 @@ sqlo_trans_dt_2_way (sqlo_t * so, df_elt_t * dfe, dk_set_t preds, ptrlong * in_p
 }
 
 
+static int
+sqlo_trans_start_is_outer (df_elt_t * dfe, df_elt_t * pred, dk_set_t trans_cols)
+{
+  /* returns true if eq pred is from outer scope, such should not drive trans direction via __all_eq */
+  op_table_t * trans_parent = dfe->_.sub.ot->ot_super;
+  df_elt_t * trans_start = NULL;
+  if (!trans_parent)
+    return 0;
+  if (!pred || (DFE_BOP_PRED != pred->dfe_type && DFE_BOP != pred->dfe_type))
+    return 0;
+  if (BOP_EQ != pred->_.bin.op)
+    return 0;
+  DO_SET (ST *, col, &trans_cols)
+    {
+      if (!DFE_SHORTCUT (pred->_.bin.left) && box_equal ((cbox_t)col, (cbox_t)pred->_.bin.left->dfe_tree))
+        {
+          trans_start = pred->_.bin.right;
+          break;
+        }
+      if (!DFE_SHORTCUT (pred->_.bin.right) && box_equal ((cbox_t)col, (cbox_t)pred->_.bin.right->dfe_tree))
+        {
+          trans_start = pred->_.bin.left; 
+          break;
+        }
+    }
+  END_DO_SET ();
+  if (DFE_SHORTCUT (trans_start) || !trans_start->dfe_tables)
+    return 0;
+  DO_SET (op_table_t *, ot, &trans_start->dfe_tables)
+    {
+      if (ot->ot_super != trans_parent)
+        return 1;
+    }
+  END_DO_SET ();
+  return 0;
+}
+
 void
 sqlo_place_trans_dt (sqlo_t * so, df_elt_t * dfe, dk_set_t preds)
 {
   /* see whether in given, out given or both.  Make importable pred lists for both.  Fill in trans_layout */
   dk_set_t in_cols, out_cols;
-  dk_set_t in = NULL;
+  dk_set_t in = NULL, all_trans_cols, test_in;
   ST * trans, * save;
   trans = dfe->_.sub.ot->ot_trans;
   in_cols = sqlo_cols_by_pos (so, dfe, trans->_.trans.in);
   out_cols = sqlo_cols_by_pos (so, dfe, trans->_.trans.out);
+  all_trans_cols = dk_set_conc (t_set_copy (in_cols), t_set_copy (out_cols));
+  /* first look at local input cols, only if they do we defer from outer scope, we never empty in/out,
+   * so if can't find local trans start we fail in old behaviour */ 
+  test_in = t_set_copy (in_cols);
   DO_SET (df_elt_t *, join, &preds)
     {
-      sqlo_rm_if_eq (&in_cols, join);
-      sqlo_rm_if_eq (&out_cols, join);
+      if (!sqlo_trans_start_is_outer (dfe, join, all_trans_cols))
+        sqlo_rm_if_eq (&test_in, join);
+    }
+  END_DO_SET ();
+  DO_SET (df_elt_t *, join, &preds)
+    {
+      /* if local start exists we defer from outer scope */
+      if (!test_in && sqlo_trans_start_is_outer (dfe, join, all_trans_cols))
+        ; /* defer to after_join */
+      else
+        {
+          sqlo_rm_if_eq (&in_cols, join);
+          sqlo_rm_if_eq (&out_cols, join);
+        }
     }
   END_DO_SET();
   if (!in_cols && !out_cols)
@@ -3838,6 +4312,15 @@ sqlo_choose_index (sqlo_t * so, df_elt_t * tb_dfe,
     {
       DO_SET (dbe_key_t *, key, &ot->ot_table->tb_keys)
 	{
+	  /* A native vector (HNSW) index is not an ordered B-tree and has no
+	     samplable page structure, so it must never be costed as a candidate
+	     for ordinary predicate-based index selection.  Costing it reaches
+	     sqlo_inx_sample -> itc_local_sample -> itc_reset -> it_new_root_image,
+	     which dereferences a root buffer that has no content map and crashes
+	     the server.  The ANN path picks the vector key explicitly by name
+	     (sqlo_vvec_key_by_name), so it never has to be found here. */
+	  if (vvec_key_p (key))
+	    continue;
 	  if (key->key_no_pk_ref && !opt_inx_name)
 	    continue;
 	  memset (&ic, 0, sizeof (ic));
@@ -3877,7 +4360,8 @@ sqlo_choose_index (sqlo_t * so, df_elt_t * tb_dfe,
 
       if (tb_dfe->_.table.text_pred)
 	{
-	  if (!opt_inx_name && !best_ic.ic_is_unique
+	  /* a leading ANN search drives this table; contains then checks its candidates */
+	  if (!opt_inx_name && !best_ic.ic_is_unique && !tb_dfe->_.table.is_vec_order
 	      && sqlo_is_text_order (so, tb_dfe))
 	    {
 	      tb_dfe->_.table.is_text_order = 1;
@@ -3948,6 +4432,21 @@ sqlo_tb_place_contains_cols (sqlo_t *so, df_elt_t *tb_dfe, df_elt_t *pred)
       4 : (('c' == pred->_.text.type) ? 2 : 3));
   sql_comp_t *sc = so->so_sc;
 
+  if ('v' == pred->_.text.type)
+    {
+      op_table_t * ot = tb_dfe->_.table.ot;
+      dbe_key_t *text_key = tb_text_key (ot->ot_table);
+      caddr_t inx_name;
+      ST * k;
+      sqlo_knn_similar_args (pred->_.text.args, &inx_name, &k);
+      sqlo_place_exp (so, tb_dfe, sqlo_df (so, pred->_.text.args[1]));
+      if (k)
+	sqlo_place_exp (so, tb_dfe, sqlo_df (so, k));
+      sqlo_place_exp (so, tb_dfe, sqlo_df (so, t_listst (3, COL_DOTTED, ot->ot_new_prefix,
+	      t_box_string (((dbe_column_t *) text_key->key_parts->data)->col_name))));
+      return;
+    }
+
   /* place the query expression */
   sqlo_place_exp (so, tb_dfe, sqlo_df (so, pred->_.text.args[1]));
 
@@ -3965,6 +4464,8 @@ sqlo_tb_place_contains_cols (sqlo_t *so, df_elt_t *tb_dfe, df_elt_t *pred)
 	  0 == stricmp ((char *) arg, "MAIN_RANGES") ||
 	  0 == stricmp ((char *) arg, "ATTR_RANGES") ||
 	       0 == stricmp ((char *) arg, "SCORE")
+	       || 0 == stricmp ((char *) arg, "DISTANCE")
+	       || 0 == stricmp ((char *) arg, "SIMILARITY")
 	       || 0 == stricmp ((char *) arg, "GEO")
 	       || 0 == stricmp ((char *) arg, "GEO_RDF"))
 	{ /* output col(s) : do nothing */
@@ -3981,6 +4482,10 @@ sqlo_tb_place_contains_cols (sqlo_t *so, df_elt_t *tb_dfe, df_elt_t *pred)
 	  0 == stricmp ((char *) arg, "SCORE_LIMIT") ||
 	  0 == stricmp ((char *) arg, "EXT_FTI")
 	  || 0 == stricmp ((char *) arg, "PRECISION")
+	  || 0 == stricmp ((char *) arg, "FUZZY")
+	  || 0 == stricmp ((char *) arg, "FUZZY_THRESHOLD")
+	  || 0 == stricmp ((char *) arg, "FUZZY_N")
+	  || 0 == stricmp ((char *) arg, "FUZZY_PREFIX")
         )
 	{ /* input parameters : place */
 	  inx ++;
@@ -3988,7 +4493,7 @@ sqlo_tb_place_contains_cols (sqlo_t *so, df_elt_t *tb_dfe, df_elt_t *pred)
 	}
       else if (inx >= surely_option_idx)
 	SQL_GPF_T1 (sc->sc_cc, "Argument not a keyword from list "
-	    "OFFBAND, DESCENDING, RANGES, MAIN_RANGES, ATTR_RANGES, START_ID, END_ID, SCORE, SCORE_LIMIT, EXT_FTI");
+	    "OFFBAND, DESCENDING, RANGES, MAIN_RANGES, ATTR_RANGES, START_ID, END_ID, SCORE, SCORE_LIMIT, EXT_FTI, FUZZY, FUZZY_THRESHOLD, FUZZY_N, FUZZY_PREFIX");
     }
   if (pred->_.text.type == 'c' || pred->_.text.type == 'x')
     {
@@ -4176,7 +4681,7 @@ sqlo_col_inverse  (sqlo_t *so, df_elt_t * tb_dfe, df_elt_t * pred, dk_set_t * co
 int
 st_is_call (ST * tree, char * f, int n_args)
 {
-  if (ST_P (tree, CALL_STMT) && DV_STRINGP (tree->_.call.name) && 0 == stricmp (f, tree->_.call.name)
+  if (ST_P (tree, CALL_STMT) && DV_STRING_TYPE (tree->_.call.name) && 0 == stricmp (f, tree->_.call.name)
       && BOX_ELEMENTS (tree->_.call.params) == n_args)
     return 1;
   return 0;
@@ -4281,6 +4786,81 @@ next_pred:;
   END_DO_SET ();
 }
 
+
+static int
+dfe_is_non_iri_const (df_elt_t * dfe)
+{
+  dtp_t dtp;
+  if (DFE_CONST != dfe->dfe_type)
+    return 0;
+  dtp = DV_TYPE_OF (dfe->dfe_tree);
+  if (DV_IRI_ID == dtp || DV_IRI_ID_8 == dtp)
+    return 0;
+  return !(IS_STRING_DTP (dtp) && (BF_IRI & box_flags (dfe->dfe_tree)));
+}
+
+
+static int
+sqlo_cp_is_iri_cmp (df_elt_t * cp)
+{
+  /* a comparison that a superclass or superproperty can satisfy differently than the stored value: not with literals only */
+  df_elt_t ** in_list = sqlo_in_list (cp, NULL, NULL);
+  uint32 inx;
+  if (!in_list)
+    return !dfe_is_non_iri_const (cp->_.bin.right);
+  for (inx = 1; inx < BOX_ELEMENTS (in_list); inx++)
+    if (!dfe_is_non_iri_const (in_list[inx]))
+      return 1;
+  return 0;
+}
+
+
+static void
+sqlo_rdf_inf_after_preds (df_elt_t * tb_dfe, dk_set_t * col_preds, dk_set_t * after_preds)
+{
+  /* With inference, an O of rdf:type that is not given ranges over the stored class and its superclasses and a P that
+     is not given over the stored property and its superproperties: sqlg_rdf_inf_1 adds a trailing iterator for them.
+     A condition on such a column must see the inferred values, so it goes to the join test, which the iterator takes
+     behind itself.  Given means as in sqlg_rdf_inf_1: a single equality. */
+  extern caddr_t rdfs_type;
+  df_elt_t * p_dfe = NULL;
+  int o_given = 0, o_iterated, p_iterated;
+  caddr_t p_const;
+  dk_set_t to_move = NULL;
+  if (tb_dfe->_.table.is_inf_col_given || !tb_is_rdf_quad (tb_dfe->_.table.ot->ot_table)
+      || !rdf_name_to_ctx (sqlo_opt_value (tb_dfe->_.table.ot->ot_opts, OPT_RDF_INFERENCE)))
+    return;
+  DO_SET (df_elt_t *, cp, col_preds)
+    {
+      dbe_column_t * col = cp_left_col (cp);
+      if (BOP_EQ != cp->_.bin.op || cp->_.bin.left == cp->_.bin.right || sqlo_in_list (cp, NULL, NULL))
+	continue;
+      if ('P' == col->col_name[0])
+	p_dfe = cp->_.bin.right;
+      else if ('O' == col->col_name[0])
+	o_given = 1;
+    }
+  END_DO_SET ();
+  p_const = dfe_iri_const (p_dfe);
+  o_iterated = !o_given && (!p_const || box_equal (rdfs_type, p_const));
+  p_iterated = !p_dfe;
+  dk_free_box (p_const);
+  DO_SET (df_elt_t *, cp, col_preds)
+    {
+      dbe_column_t * col = cp_left_col (cp);
+      if ((('O' == col->col_name[0] && o_iterated) || ('P' == col->col_name[0] && p_iterated))
+	  && sqlo_cp_is_iri_cmp (cp))
+	t_set_push (&to_move, (void*) cp);
+    }
+  END_DO_SET ();
+  DO_SET (df_elt_t *, pred, &to_move)
+    {
+      t_set_push (after_preds, (void*) pred);
+      t_set_delete (col_preds, (void*) pred);
+    }
+  END_DO_SET ();
+}
+
 void
 sqlo_tb_col_preds (sqlo_t * so, df_elt_t * tb_dfe, dk_set_t preds,
 		   dk_set_t nj_preds)
@@ -4305,7 +4885,7 @@ sqlo_tb_col_preds (sqlo_t * so, df_elt_t * tb_dfe, dk_set_t preds,
       else if (DFE_TEXT_PRED == pred->dfe_type && !pred->_.text.geo)
 	{
 	  dk_set_t text_after_preds = NULL;
-	  if (pred->_.text.type == 'c' || pred->_.text.type == 'x')
+	  if (pred->_.text.type == 'c' || pred->_.text.type == 'x' || pred->_.text.type == 'v')
 	    {
 	      if (tb_dfe->_.table.text_pred)
 		sqlc_new_error (so->so_sc->sc_cc, "37000", "SQ040",
@@ -4382,9 +4962,34 @@ sqlo_tb_col_preds (sqlo_t * so, df_elt_t * tb_dfe, dk_set_t preds,
       pred->dfe_is_placed = DFE_PLACED;
     }
   END_DO_SET();
+  sqlo_rdf_inf_after_preds (tb_dfe, &col_preds, &after_preds);
   sqlo_table_locus (so, tb_dfe, col_preds, &after_preds, nj_preds, &vdb_preds);
 
   tb_dfe->_.table.col_preds = col_preds;
+  if (tb_dfe->_.table.is_vec_order && tb_dfe->_.table.ot && tb_dfe->_.table.ot->ot_vec_index && col_preds)
+    {
+      /* A secondary predicate on this table (or one on its primary key,
+	 e.g. an id range/eq alongside X_SIMILAR) does not cancel leading
+	 ANN.  vvec_search_node already drives this table off its PK
+	 (sqlg_vvec_pk_lookup_spec/sqlg_key_source_create, sqlgen.c) with
+	 order_key forced to main_key -- a col_pred on a non-PK column could
+	 never bind a search_spec range there anyway, so instead every
+	 col_pred here is moved to after_preds and runs as an ordinary
+	 per-row filter (after_preds -> join_test -> src_after_test) *after*
+	 the ANN search and its PK-driven row fetch, exactly like
+	 text_node/xpath_node already do for their own leftover predicates.
+	 This keeps vvec_search_node -- SIMILARITY/DISTANCE's only producer
+	 -- alive instead of stranding them with nothing to reference.  The
+	 result is still the top-k ANN candidate set, just narrowed by the
+	 extra condition rather than exhaustively rescanned for it. */
+      DO_SET (df_elt_t *, extra_pred, &col_preds)
+	{
+	  t_set_push (&after_preds, extra_pred);
+	}
+      END_DO_SET ();
+      col_preds = NULL;
+      tb_dfe->_.table.col_preds = NULL;
+    }
   /* save and reset the cond exp flag.  If you do col preds with this flag on, you get the expression calculated AFTER the col is fetched, not before */
   old_cond = so->so_place_code_forr_cond;
   so->so_place_code_forr_cond = 0;
@@ -4427,6 +5032,7 @@ sqlo_tb_col_preds (sqlo_t * so, df_elt_t * tb_dfe, dk_set_t preds,
       so->so_context_dt = old_ctx;
     }
   END_DO_SET ();
+  sqlo_rdf_inf_out_cols (so, tb_dfe);
   sqlo_choose_index (so, tb_dfe, &merged_col_preds, &after_preds);
   sqlo_in_place_in_pred (so, tb_dfe, &merged_col_preds, &after_preds);
   sqlo_tb_order (so, tb_dfe, merged_col_preds);
@@ -5613,6 +6219,25 @@ return 1;
 extern int chash_per_query_pct;
 
 
+/* a hash fill join cannot carry a virtual col of OT, so none if the statement reads one */
+int
+sqlo_virtual_cols_refd (op_table_t * dt_ot, op_table_t * ot)
+{
+  ST * tree = dt_ot ? dt_ot->ot_dt : NULL;
+  if (!ot->ot_virtual_cols)
+    return 0;
+  if (!tree)
+    return 1;
+  DO_SET (op_virt_col_t *, vc, &ot->ot_virtual_cols)
+    {
+      if (box_is_subtree ((caddr_t) tree, (caddr_t) vc->vc_tree))
+	return 1;
+    }
+  END_DO_SET();
+  return 0;
+}
+
+
 int
 sqlo_try_hash (sqlo_t * so, df_elt_t * dfe, op_table_t * super_ot, float * score_ret)
 {
@@ -5639,6 +6264,9 @@ sqlo_try_hash (sqlo_t * so, df_elt_t * dfe, op_table_t * super_ot, float * score
   ref_arity = dfe_arity_with_supers (dfe->dfe_prev);
   if (!hash_join_enable || (mode && OPT_HASH != mode))
     return 0;
+  if (!enable_chash_join
+      || !(so->so_sc->sc_cc && so->so_sc->sc_cc->cc_query ? so->so_sc->sc_cc->cc_query->qr_proc_vectored : enable_vec))
+    return 0;	/* only the vectored chash join is maintained: with either off this would be a row hash.  No query when only scoping a view */
   if (DFE_TABLE != dfe->dfe_type || dfe_ot (dfe)->ot_is_proc_view)
     return 0;
   if (OPT_HASH != mode && ot && ot->ot_table && tb_is_rdf_quad (ot->ot_table)
@@ -5715,7 +6343,8 @@ sqlo_try_hash (sqlo_t * so, df_elt_t * dfe, op_table_t * super_ot, float * score
   dfe->_.table.text_pred = NULL; /* if text pred on inner table of hash join, the filler will always do the text pred */
   sqlo_check_col_pred_placed (dfe);
   sqlo_hash_redundant_keys (so, &hash_refs, &hash_keys);
-  if (sqlo_hash_fill_join (so, dfe, &fill_dfe, org_preds, hash_keys, ref_arity))
+  if (!sqlo_virtual_cols_refd (super_ot, ot)
+      && sqlo_hash_fill_join (so, dfe, &fill_dfe, org_preds, hash_keys, ref_arity))
     {
       sqlo_check_col_pred_placed (dfe);
       fill_unit = fill_dfe->dfe_unit;
@@ -5761,6 +6390,7 @@ sqlo_try_hash (sqlo_t * so, df_elt_t * dfe, op_table_t * super_ot, float * score
   dfe->_.table.index_path = NULL; /* if hash is better, no inx path */
   dfe->_.table.hash_role = HR_REF;
   dfe->_.table.out_cols = NULL;
+  dfe->_.table.vc_out_cols = NULL;
   dfe->_.table.hash_filler = fill_dfe;
   dfe->dfe_unit = HASH_LOOKUP_COST + HASH_ROW_COST * MAX (0, dfe->dfe_arity - 1);
   fill_dfe->dfe_unit = fill_unit;
@@ -5789,6 +6419,7 @@ sqlo_try_hash (sqlo_t * so, df_elt_t * dfe, op_table_t * super_ot, float * score
     }
   dfe->dfe_remote_locus_refs = hash_pred_locus_refs;/* Bug 1500 */
   dfe->_.table.join_test = sqlo_and_list_body (so, LOC_LOCAL, dfe, post_preds);
+  sqlo_rdf_inf_out_cols (so, dfe);
   dfe->dfe_unit = 0;
   *score_ret = sqlo_score (super_ot->ot_work_dfe, super_ot->ot_work_dfe->_.sub.in_arity);
   if (!dfe->_.table.is_unique)
@@ -6301,10 +6932,27 @@ sqlo_dt_imp_pred_list_cols (sqlo_t *so, df_elt_t *tb_dfe, df_elt_t *dfe)
 #endif
 
 
+int enable_ro2sq_late_complete = 1;
+
+int
+sqlo_is_oby_key_completion (op_table_t * ot, df_elt_t * sel_dfe)
+{
+  /* __ro2sq () selected out of a group or sort is read after it, so it completes what the group or sort kept */
+  if (!enable_ro2sq_late_complete || !st_is_call (sel_dfe->dfe_tree, "__ro2sq", 1))
+    return 0;
+  return (ot->ot_group_dfe && ot->ot_group_dfe->dfe_is_placed) || (ot->ot_oby_dfe && ot->ot_oby_dfe->dfe_is_placed);
+}
+
+
 void
 sqlo_set_select_mode (sqlo_t * so, op_table_t * ot, df_elt_t * sel_dfe, ST * top_exp)
 {
   so->so_place_code_forr_cond = 0;
+  if (sqlo_is_oby_key_completion (ot, sel_dfe))
+    {
+      so->so_place_code_forr_cond = 1;
+      return;
+    }
   if (IS_BOX_POINTER (top_exp) && top_exp->_.top.skip_exp)
     {
       if (ot->ot_group_dfe || ot->ot_fun_refs)
@@ -7221,6 +7869,16 @@ sqlo_layout_1 (sqlo_t * so, op_table_t * ot, int is_top)
       /* all tables in sequence, now groups and top select and what else */
       if (ST_P (ot->ot_dt, SELECT_STMT))
 	{
+	  if (!ot->ot_from_dfes && ot->ot_preds)
+	    {
+	      /* A select without FROM, as (select 1 as x) s in ... where s.x = 2, has no table to place the preds
+	         imported into it with: place them as a filter in front of the selection.  All of ot_preds go in,
+	         nothing else can have placed them. */
+	      df_elt_t * filter = sqlo_new_dfe (so, DFE_FILTER, NULL);
+	      filter->_.filter.body = sqlo_and_list_body (so, LOC_LOCAL, so->so_gen_pt, ot->ot_preds);
+	      filter->_.filter.preds = t_set_copy (ot->ot_preds);
+	      sqlo_place_dfe_after (so, LOC_LOCAL, so->so_gen_pt, filter);
+	    }
 	  sqlo_fun_ref_epilogue (so, ot);
 	  if (is_top || SEL_IS_DISTINCT (ot->ot_dt) || sel_n_breakup (ot->ot_dt))
 	    {

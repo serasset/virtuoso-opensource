@@ -421,6 +421,8 @@ int32 c_sqlo_max_layouts = 0;
 extern int sqlo_max_layouts; /* from sqldf.c */
 extern int32 sqlo_compiler_exceeds_run_factor;
 extern size_t sqlo_max_mp_size;
+extern float sqlo_vvec_ann_cost_bias; /* from wifn.h */
+float c_sqlo_vvec_ann_cost_bias = 1.0f;
 extern long mp_sparql_cap;
 int32 c_mp_sparql_cap = -1;
 
@@ -475,6 +477,7 @@ extern int32 sparql_construct_max_triples;
 extern size_t sparql_max_mem_in_use;
 extern int rdf_create_graph_keywords;
 extern int rdf_query_graph_keywords;
+extern int32 sparql_strict_langstring_ebv;
 
 int32 c_sparql_result_set_max_rows = 0;
 size_t c_sparql_max_mem_in_use = 0L;
@@ -485,6 +488,11 @@ extern int32 enable_qp;
 extern int32 dc_max_batch_sz;
 extern int32 dc_max_q_batch_sz;
 extern int32 dc_batch_sz;
+extern int32 vgraph_max_threads, vgraph_min_batch, vgraph_max_graph_nodes, vgraph_max_graph_triples;
+extern int32 vgraph_cache_ttl, vgraph_cache_max_entries;
+extern size_t vgraph_cache_max, vgraph_max_workspace, vgraph_edge_weight_max;
+extern int32 vgraph_edge_weight_array, vgraph_index_walk, vgraph_dense_node_index;
+extern int32 vgraph_narrow_edge_index, vgraph_one_pred_store, vgraph_pagerank_gather, vgraph_parallel_bfs;
 extern int32 enable_dyn_batch_sz;
 extern int c_query_log;
 extern char * c_query_log_file;
@@ -1066,6 +1074,15 @@ cfg_setup (void)
   if (cfg_getlong (pconfig, section, "StopCompilerWhenXOverRunTime", &sqlo_compiler_exceeds_run_factor) == -1)
     sqlo_compiler_exceeds_run_factor = 0;
 
+  /* ANN cost bias: float value, default 1.0. Lower (e.g., 0.01) forces ANN plans for small tables in tests. */
+  {
+    char *cost_bias_str = NULL;
+    if (cfg_getstring (pconfig, section, "VectorANNCostBias", &cost_bias_str) == -1 || !cost_bias_str || sscanf (cost_bias_str, "%f", &c_sqlo_vvec_ann_cost_bias) != 1)
+      c_sqlo_vvec_ann_cost_bias = 1.0f;
+    if (c_sqlo_vvec_ann_cost_bias <= 0)
+      c_sqlo_vvec_ann_cost_bias = 1.0f;
+  }
+
   if (cfg_getsize (pconfig, section, "MaxMemPoolSize", &size_t_helper) == -1)
     sqlo_max_mp_size = 400000000;
   else
@@ -1103,7 +1120,7 @@ cfg_setup (void)
   if (0 != cfg_getsize (pconfig, section, "MaxQueryMem", &c_max_large_vec))
     c_max_large_vec = 0;
 
-  if (0 != cfg_getsize (pconfig, section, "HashJoinSpace", &size_t_helper))
+  if (0 != cfg_getsize (pconfig, section, "HashJoinSpace", &size_t_helper) || 0 == size_t_helper)
     chash_space_avail = MAX (1000000000, main_bufs * 1000);
   else
     chash_space_avail = ((MIN (size_t_helper, 10000000) >> 1) << 1);
@@ -1706,6 +1723,28 @@ cfg_setup (void)
 
 
   /*
+   *  Parse [Graph] section; a missing key keeps the default the variable
+   *  is initialized to in bif_graph.c, which also checks the ranges.
+   */
+  section = "Graph";
+  cfg_getlong (pconfig, section, "MaxThreads", &vgraph_max_threads);
+  cfg_getlong (pconfig, section, "CacheTTL", &vgraph_cache_ttl);
+  cfg_getlong (pconfig, section, "CacheMaxEntries", &vgraph_cache_max_entries);
+  cfg_getsize (pconfig, section, "CacheMax", &vgraph_cache_max);
+  cfg_getlong (pconfig, section, "MinBatch", &vgraph_min_batch);
+  cfg_getlong (pconfig, section, "MaxNodes", &vgraph_max_graph_nodes);
+  cfg_getsize (pconfig, section, "MaxWorkspace", &vgraph_max_workspace);
+  cfg_getlong (pconfig, section, "MaxTriples", &vgraph_max_graph_triples);
+  cfg_getlong (pconfig, section, "EdgeWeightArray", &vgraph_edge_weight_array);
+  cfg_getsize (pconfig, section, "EdgeWeightMax", &vgraph_edge_weight_max);
+  cfg_getlong (pconfig, section, "IndexWalk", &vgraph_index_walk);
+  cfg_getlong (pconfig, section, "DenseNodeIndex", &vgraph_dense_node_index);
+  cfg_getlong (pconfig, section, "NarrowEdgeIndex", &vgraph_narrow_edge_index);
+  cfg_getlong (pconfig, section, "OnePredStore", &vgraph_one_pred_store);
+  cfg_getlong (pconfig, section, "PageRankGather", &vgraph_pagerank_gather);
+  cfg_getlong (pconfig, section, "ParallelBFS", &vgraph_parallel_bfs);
+
+  /*
    *  Parse [SPARQL] section
    */
   section = "SPARQL";
@@ -1725,6 +1764,8 @@ cfg_setup (void)
   if (cfg_getlong (pconfig, section, "QueryGraphKeywords", &c_rdf_query_graph_keywords) == -1)
     c_rdf_query_graph_keywords = 0;
 
+  if (cfg_getlong (pconfig, section, "StrictLangStringEBV", &sparql_strict_langstring_ebv) == -1)
+    sparql_strict_langstring_ebv = 0;
   if (cfg_getlong (pconfig, section, "TransitivityCacheEnabled", &tn_cache_enable) == -1)
     tn_cache_enable = 0;
 
@@ -2121,6 +2162,7 @@ new_db_read_cfg (dbe_storage_t * ignore, const char *mode)
   txn_after_image_limit = c_txn_after_image_limit;
   n_fds_per_file = c_n_fds_per_file;
   sqlo_max_layouts = c_sqlo_max_layouts;
+  sqlo_vvec_ann_cost_bias = c_sqlo_vvec_ann_cost_bias;
   sql_proc_use_recompile = c_sql_proc_use_recompile;
 
 
@@ -2214,51 +2256,73 @@ new_db_read_cfg (dbe_storage_t * ignore, const char *mode)
 }
 
 /*
- * Parses string like "42K" which mean size of DB element (file, stripe etc).
- * On return sets `size', if stated, `modifier', if stated, and `n_pages', if stated.
+ * Parses a size like "42K" or "42KB" for a DB element (file, stripe etc.)
+ * or a memory limit.  K, M, G and T, each optionally followed by B, are
+ * powers of 1024; B alone is the count itself, which is bytes for `size'
+ * and pages for `n_pages'.  A number without a suffix is bytes.  A bare 0
+ * means unlimited; the callers that cannot use 0 refuse it themselves.
+ * On return sets `size', if stated, `modifier' (K, M, G, T, B or 0), if
+ * stated, and `n_pages', if stated.
  * returns 0 on success, nonzero on error.
  */
 int
 cfg_parse_size_with_modifier (const char *valstr, unsigned long *size, char *modifier, unsigned long *n_pages)
 {
-  unsigned long size_ = 0;
-  char modifier_ = 0;
+  unsigned long long size_, mult = 1;
   unsigned long n_pages_ = 0;
+  char modifier_ = 0;
+  char *end;
 
   if (!valstr)
     GPF_T;
 
-  size_ = (unsigned long) atol (valstr);
-  if (size_ == 0)
-    {
-      return -1;
-    }
+  if (!isdigit ((unsigned char) *valstr))
+    return -1;
+  errno = 0;
+  size_ = strtoull (valstr, &end, 10);
+  if (errno == ERANGE)
+    return -1;
 
-  modifier_ = toupper (valstr[strlen (valstr) - 1]);
+  modifier_ = toupper ((unsigned char) *end);
   switch (modifier_)
     {
-    case 'K':
-      n_pages_ = size_ / KILOS_PER_PAGE;
-      size_ *= 1024;
-      break;
-    case 'M':
-      n_pages_ = (1024 * size_) / KILOS_PER_PAGE;
-      size_ *= 1024 * 1024;
-      break;
+    case 'T':
+      mult *= 1024;
+      /* FALLTHROUGH */
     case 'G':
-      n_pages_ = (1024 * 1024 * size_) / KILOS_PER_PAGE;
-      size_ *= 1024 * 1024 * 1024;
+      mult *= 1024;
+      /* FALLTHROUGH */
+    case 'M':
+      mult *= 1024;
+      /* FALLTHROUGH */
+    case 'K':
+      mult *= 1024;
+      end++;
+      if (toupper ((unsigned char) *end) == 'B')
+	end++;
       break;
     case 'B':
-      n_pages_ = size_;
+      end++;
+      break;
+    case 0:
       break;
     default:
-      if (!isdigit (modifier_))
-	return -1;
+      return -1;
     }
+  if (*end)
+    return -1;
+  if (size_ == 0 && modifier_)
+    return -1;
+  if (size_ > ULONG_MAX / mult)
+    return -1;
+  if (modifier_ == 'B')
+    n_pages_ = (unsigned long) size_;
+  size_ *= mult;
+  if (modifier_ && modifier_ != 'B')
+    n_pages_ = (unsigned long) (size_ / (KILOS_PER_PAGE * 1024));
 
   if (size)
-    *size = size_;
+    *size = (unsigned long) size_;
   if (modifier)
     *modifier = modifier_;
   if (n_pages)
@@ -2287,8 +2351,9 @@ extern int64 get_total_sys_mem (void);
 static int
 cfg_get_number_of_buffers (PCONFIG pc, char *sec, char *attr, int32 * sz)
 {
-  char *valstr;
-  int64 val;
+  char *valstr, *end;
+  unsigned long val;
+  int64 mult = 1;
   char suffix;
   int64 nbufs;
   int64 total_mem = get_total_sys_mem ();
@@ -2296,38 +2361,54 @@ cfg_get_number_of_buffers (PCONFIG pc, char *sec, char *attr, int32 * sz)
   if (-1 == cfg_getstring (pc, sec, attr, &valstr))
     return -1;
 
-  val = (int64) atol (valstr);
-  if (val <= 0)
+  if (!isdigit ((unsigned char) *valstr))
+    return -1;
+  errno = 0;
+  val = strtoul (valstr, &end, 10);
+  if (errno == ERANGE || val == 0)
     return -1;
 
-  suffix = toupper (valstr[strlen (valstr) - 1]);
+  suffix = toupper ((unsigned char) *end);
   switch (suffix)
     {
-    case 'M':
-      val *= 1024 * 1024;
-      nbufs = val / PAGE_SZ;
-      nbufs -= nbufs % 1000;
-      break;
-
     case 'G':
-      val *= 1024 * 1024 * 1024;
-      nbufs = val / PAGE_SZ;
-      nbufs -= nbufs % 1000;
+      mult *= 1024;
+      /* FALLTHROUGH */
+    case 'M':
+      mult *= 1024 * 1024;
+      end++;
+      if (toupper ((unsigned char) *end) == 'B')
+	end++;
       break;
-
     case '%':
+      end++;
+      break;
+    case 0:
+      break;
+    default:
+      return -1;
+    }
+  if (*end)
+    return -1;
+
+  if (mult > 1)
+    {
+      if ((uint64) val > (uint64) (INT64_MAX / mult))
+	return -1;
+      nbufs = (int64) val * mult / PAGE_SZ;
+      nbufs -= nbufs % 1000;
+    }
+  else if (suffix == '%')
+    {
       if (val > 100)
 	return -1;
-      val = (int64) ((total_mem / 100) * val);
-      nbufs = val / PAGE_SZ;
+      nbufs = (int64) ((total_mem / 100) * val) / PAGE_SZ;
       nbufs -= nbufs % 1000;
-      break;
-
-    default:
-      if (!isdigit (suffix))
-	return -1;
-      nbufs = val;
     }
+  else if (val > INT64_MAX)
+    return -1;
+  else
+    nbufs = (int64) val;
 
 #ifndef NDEBUG
   log_debug ("NumberOfBuffers=%ld", nbufs);
@@ -2343,31 +2424,37 @@ cfg_get_number_of_buffers (PCONFIG pc, char *sec, char *attr, int32 * sz)
 static int
 cfg_get_max_dirty_buffers (PCONFIG pc, char *sec, char *attr, int32 * sz)
 {
-  char *valstr;
+  char *valstr, *end;
+  unsigned long uval;
   int32 val;
-  char suffix;
 
   if (-1 == cfg_getstring (pc, sec, attr, &valstr))
     return -1;
 
-  val = (int32) atol (valstr);
-  if (val <= 0)
+  if (!isdigit ((unsigned char) *valstr))
     return -1;
+  errno = 0;
+  uval = strtoul (valstr, &end, 10);
+  if (errno == ERANGE || uval == 0 || uval > INT32_MAX)
+    return -1;
+  val = (int32) uval;
 
-  suffix = toupper (valstr[strlen (valstr) - 1]);
-  switch (suffix)
+  switch (*end)
     {
     case '%':
+      if (end[1])
+	return -1;
       if (val > 100)
 	val = 50;
       val = (int32) ((c_number_of_buffers / 100) * val);
       val -= val % 1000;
       break;
 
-    default:
-      if (!isdigit (suffix))
-	return -1;
+    case 0:
       break;
+
+    default:
+      return -1;
     }
 
 #ifndef NDEBUG
@@ -2456,7 +2543,7 @@ new_dbs_read_cfg (dbe_storage_t * dbs, const char *ignore_file_name)
 	      exit (-1);
 	    }
 
-	  if (cfg_parse_size_with_modifier (keyname, &llen, NULL, NULL))
+	  if (cfg_parse_size_with_modifier (keyname, &llen, NULL, NULL) || 0 == llen)
 	    {
 	      log_error ("The values for log segment %d are invalid", nlog_segments);
 	      exit (-1);
@@ -2516,7 +2603,7 @@ new_dbs_read_cfg (dbe_storage_t * dbs, const char *ignore_file_name)
 	  n_stripes = cslnumentries (pconfig->value) - 1;
 	  segszstr = cslentry (pconfig->value, 1);
 
-	  if (cfg_parse_size_with_modifier (segszstr, &segszvalue, &modifier, &n_pages))
+	  if (cfg_parse_size_with_modifier (segszstr, &segszvalue, &modifier, &n_pages) || 0 == segszvalue)
 	    {
 	      log_error ("The size for strip segment %d is invalid", nsegs);
               csl_free (segszstr);

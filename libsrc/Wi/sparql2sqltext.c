@@ -2713,7 +2713,7 @@ ssg_print_literal_as_sqlval (spar_sqlgen_t *ssg, ccaddr_t type, SPART *lit)
     {
       caddr_t dflt_xsd_type_of_box = xsd_type_of_box (value);
       int dt_twobytes_for_bif = 0;
-      int box_is_plain_num = ((type == dflt_xsd_type_of_box)
+      int box_is_plain_num = (((type == dflt_xsd_type_of_box) && !IS_GENERIC_DURATION (value))
         || ((uname_xmlschema_ns_uri_hash_decimal == type) && (uname_xmlschema_ns_uri_hash_double == dflt_xsd_type_of_box))
         || ((uname_xmlschema_ns_uri_hash_boolean == type) && (DV_LONG_INT == DV_TYPE_OF (value)) && ((0 == unbox(value)) || (1 == unbox(value)))) );
       dk_free_box (dflt_xsd_type_of_box);
@@ -2793,7 +2793,7 @@ ssg_print_literal_as_long (spar_sqlgen_t *ssg, SPART *lit)
   if ((NULL != datatype) || (NULL != language))
     {
       int dt_twobytes_for_bif = 0;
-      if ((NULL == language) && (datatype == xsd_type_of_box (value)))
+      if ((NULL == language) && (datatype == xsd_type_of_box (value)) && !IS_GENERIC_DURATION (value))
         {
           ssg_print_box_as_sql_atom (ssg, value, SQL_ATOM_ABORT_ON_CAST);
           return;
@@ -2840,6 +2840,14 @@ ssg_print_literal_as_long (spar_sqlgen_t *ssg, SPART *lit)
     (DV_BLOB_HANDLE == value_dtp) || (DV_UNAME == value_dtp) ||
     (DV_XML_ENTITY == value_dtp) )
     {
+      if ((DV_STRING == value_dtp) && !(box_flags (value) & BF_IRI))
+        {
+          /* what DB.DBA.RDF_MAKE_LONG_OF_LITERAL makes of a plain string, without a PL call per row */
+          ssg_puts (" rdf_box (");
+          ssg_print_literal_as_sqlval (ssg, NULL, (SPART *)value);
+          ssg_puts (", 257, 257, 0, 1)");
+          return;
+        }
       ssg_puts (" DB.DBA.RDF_MAKE_LONG_OF_LITERAL (");
       ssg_print_literal_as_sqlval (ssg, NULL, (SPART *)value);
       ssg_putchar (')');
@@ -3013,6 +3021,11 @@ ssg_print_tr_var_expn (spar_sqlgen_t *ssg, SPART *var, ssg_valmode_t needed, con
             }
         }
       rv->_.retval.vname = saved_vname;
+    }
+  else if ((NULL != qm) && (SPART_VARR_FIXED & SPARP_FIELD_CONST_RVR_OF_QM (qm, var->_.var.tr_idx)->rvrRestrictions))
+    { /* a constant of the quad map has no column in the triple's derived table */
+      SPART *fld_const = spar_make_qname_or_literal_from_rvr (ssg->ssg_sparp, SPARP_FIELD_CONST_RVR_OF_QM (qm, var->_.var.tr_idx), 0);
+      ssg_print_scalar_expn (ssg, fld_const, needed, asname);
     }
   else
     ssg_print_valmoded_scalar_expn (ssg, rv, needed, native, asname);
@@ -3864,8 +3877,8 @@ ssg_print_builtin_expn (spar_sqlgen_t *ssg, SPART *tree, int top_filter_op, ssg_
 {
   const sparp_bif_desc_t *sbd = sparp_bif_descs + tree->_.builtin.desc_ofs;
   SPART **args = tree->_.builtin.args;
-  SPART *arg1 = ((NULL != args) ? args[0] : NULL);
-  ssg_valmode_t arg1_native = ((NULL != args) ? sparp_expn_native_valmode (ssg->ssg_sparp, arg1) : NULL);
+  SPART *arg1 = ((0 < BOX_ELEMENTS_0 (args)) ? args[0] : NULL);
+  ssg_valmode_t arg1_native = ((NULL != arg1) ? sparp_expn_native_valmode (ssg->ssg_sparp, arg1) : NULL);
   int argctr;
   ssg_valmode_t op_fmt = NULL;
   int arg1_restr_bits;
@@ -4234,7 +4247,7 @@ expanded_sameterm_ready:
           ssg_puts_with_comment (" NULL", "optimized LANG");
           goto print_asname;
         }
-      ssg_puts (" DB.DBA.rdf_lang_impl (");
+      ssg_puts (" __rdf_lang_impl (");
       ssg_print_scalar_expn (ssg, arg1, SSG_VALMODE_LONG, NULL_ASNAME);
       ssg_puts (")");
       goto print_asname;
@@ -4621,21 +4634,30 @@ expanded_sameterm_ready:
           }
         switch (sbd->sbd_subtype)
           {
+          case SPAR_BIF_TRIPLE:
+            ssg_puts (" rdf_triple_impl (");
+            ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
+            ssg_puts (", ");
+            ssg_print_scalar_expn (ssg, tree->_.builtin.args[1], SSG_VALMODE_LONG, NULL_ASNAME);
+            ssg_puts (", ");
+            ssg_print_scalar_expn (ssg, tree->_.builtin.args[2], SSG_VALMODE_LONG, NULL_ASNAME);
+            ssg_puts (")");
+            goto print_asname;
           case SPAR_BIF_TRIPLE_SUBJECT:
             ssg_puts (" DB.DBA.RDF_STAR_TT_GET_S (");
             ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
             ssg_puts (", NULL)");
-            goto cant_have_asname;
+            goto print_asname;
           case SPAR_BIF_TRIPLE_PREDICATE:
             ssg_puts (" DB.DBA.RDF_STAR_TT_GET_P (");
             ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
             ssg_puts (", NULL, NULL)");
-            goto cant_have_asname;
+            goto print_asname;
           case SPAR_BIF_TRIPLE_OBJECT:
             ssg_puts (" DB.DBA.RDF_STAR_TT_GET_O (");
             ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
             ssg_puts (", NULL)");
-            goto cant_have_asname;
+            goto print_asname;
           default:
             break;
           }
@@ -4761,7 +4783,7 @@ expanded_sameterm_ready:
                       ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
                       ssg_puts (")");
                     }
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_HASLANGDIR:
                 {
@@ -4777,14 +4799,14 @@ expanded_sameterm_ready:
                       ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
                       ssg_puts (")");
                     }
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_LANGDIR:
                 {
                   ssg_puts (" DB.DBA.rdf_langdir_impl (");
                   ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
                   ssg_puts (")");
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_STRLANGDIR:
                 {
@@ -4811,7 +4833,7 @@ expanded_sameterm_ready:
                   ssg_puts (" DB.DBA.rdf_dir_impl (");
                   ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
                   ssg_puts (")");
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_ISTRIPLE:
                 {
@@ -4820,26 +4842,37 @@ expanded_sameterm_ready:
                   ssg_puts (", 0) like '" RDF_STAR_NS "%' then 1 else 0 end");
                   goto cant_have_asname;
                 }
+              case SPAR_BIF_TRIPLE:
+                {
+                  ssg_puts (" rdf_triple_impl (");
+                  ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_LONG, NULL_ASNAME);
+                  ssg_puts (", ");
+                  ssg_print_scalar_expn (ssg, tree->_.builtin.args[1], SSG_VALMODE_LONG, NULL_ASNAME);
+                  ssg_puts (", ");
+                  ssg_print_scalar_expn (ssg, tree->_.builtin.args[2], SSG_VALMODE_LONG, NULL_ASNAME);
+                  ssg_puts (")");
+                  goto print_asname;
+                }
               case SPAR_BIF_TRIPLE_SUBJECT:
                 {
                   ssg_puts (" DB.DBA.RDF_STAR_TT_GET_S (");
                   ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
                   ssg_puts (", NULL)");
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_TRIPLE_PREDICATE:
                 {
                   ssg_puts (" DB.DBA.RDF_STAR_TT_GET_P (");
                   ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
                   ssg_puts (", NULL, NULL)");
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_TRIPLE_OBJECT:
                 {
                   ssg_puts (" DB.DBA.RDF_STAR_TT_GET_O (");
                   ssg_print_scalar_expn (ssg, tree->_.builtin.args[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
                   ssg_puts (", NULL)");
-                  goto cant_have_asname;
+                  goto print_asname;
                 }
               case SPAR_BIF_UNNEST:
                 {
@@ -5037,6 +5070,9 @@ valmode_is_found:
           ssg_valmode_t arg1_native = sparp_expn_native_valmode (sparp, arg1);
           if (IS_BOX_POINTER (arg1_native))
             {
+              /* the argument is aggregated as is, see sparp_argtype_of_function () */
+              if (arg1_native->qmfIsSubformatOfLongWhenEqToSql && (uname_SPECIAL_cc_bif_c_GROUPING != name))
+                return arg1_native;
               return SSG_VALMODE_SQLVAL;
             }
           if (SSG_VALMODE_NUM == arg1_native)
@@ -5384,6 +5420,19 @@ const char *ssg_tmpl_ref_short_of_X (qm_format_t *qm_fmt, ssg_valmode_t native)
 
 #define SSG_IDENTITY_VALMODED_TMPL ((const char *)1)
 
+/* a boolean cast to a number is its 0 or 1, no xsd:boolean literal has to be made for the cast */
+static ssg_valmode_t
+ssg_xqf_cast_arg_valmode (spar_sqlgen_t *ssg, xqf_str_parser_desc_t *parser_desc, SPART *arg)
+{
+  switch (parser_desc->p_dest_dtp)
+    {
+    case DV_LONG_INT: case DV_NUMERIC: case DV_DOUBLE_FLOAT: case DV_SINGLE_FLOAT:
+      if (SSG_VALMODE_BOOL == sparp_expn_native_valmode (ssg->ssg_sparp, arg))
+        return SSG_VALMODE_BOOL;
+    }
+  return SSG_VALMODE_SQLVAL;
+}
+
 const char *ssg_tmpl_X_of_Y (spar_sqlgen_t *ssg, ssg_valmode_t needed, ssg_valmode_t native)
 {
   if (SSG_VALMODE_LONG == needed)
@@ -5634,6 +5683,13 @@ ssg_triple_retval_alias (spar_sqlgen_t *ssg, SPART *triple, int field_idx, int c
   quad_map_t *qm;
   if (SPART_TRIPLE_FIELDS_COUNT <= field_idx)
     return t_box_dv_short_string (simple_vname);
+  if (triple->_.triple.ft_type == uname_bif_c_vector_search)
+    {
+      /* score and distance cols are named after their variables, so ?s or ?S would meet the subject's "S", ?g or ?G the graph's "G" */
+      if ((SPART_TRIPLE_SUBJECT_IDX == field_idx) || (SPART_TRIPLE_GRAPH_IDX == field_idx))
+        return t_box_sprintf (210, "vs~%.100s", simple_vname);
+      return t_box_dv_short_string (simple_vname);
+    }
   qm = triple->_.triple.tc_list[0]->tc_qm;
   if ((0 != triple->_.triple.ft_type) || (NULL == qm->qmTableName) || (NULL == strstr (qm->qmTableName, "DB.DBA.RDF_QUAD")))
     {
@@ -5843,7 +5899,7 @@ ssg_print_scalar_expn (spar_sqlgen_t *ssg, SPART *tree, ssg_valmode_t needed, co
               {
                 ssg_puts (" CAST (");
                 ssg->ssg_indent++;
-                ssg_print_scalar_expn (ssg, tree->_.funcall.argtrees[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
+                ssg_print_scalar_expn (ssg, tree->_.funcall.argtrees[0], ssg_xqf_cast_arg_valmode (ssg, parser_desc, tree->_.funcall.argtrees[0]), NULL_ASNAME);
                 ssg->ssg_indent--;
                 ssg_puts_with_comment (" AS ", "xqf parser funcall");
                 ssg_puts (parser_desc->p_sql_cast_type);
@@ -6117,6 +6173,9 @@ args_are_printed:
             if ((DV_STRING == DV_TYPE_OF (litvalue)) &&
               ((NULL != littype) || (NULL != litlang)) )
               ssg_print_tmpl (ssg, needed, needed->qmfShortOfTypedsqlvalTmpl, NULL, NULL, tree, asname);
+            else if ((NULL != littype) && (NULL == litlang) && ((uname_xmlschema_ns_uri_hash_duration == littype)
+                || (uname_xmlschema_ns_uri_hash_dayTimeDuration == littype) || (uname_xmlschema_ns_uri_hash_yearMonthDuration == littype)) )
+              ssg_print_tmpl (ssg, needed, needed->qmfShortOfTypedsqlvalTmpl, NULL, NULL, tree, asname); /* the plain value does not tell which duration it is */
             else if ((0 != needed->qmfDtpOfNiceSqlval) &&
               (needed->qmfDtpOfNiceSqlval == DV_TYPE_OF (litvalue)) &&
               (NULL != needed->qmfShortOfNiceSqlvalTmpl) )
@@ -6578,7 +6637,8 @@ ssg_print_rvr_fixed_val (spar_sqlgen_t *ssg, rdf_val_range_t *rvr, ssg_valmode_t
     goto use_sql_box;
   if ((NULL != rvr->rvrFixedOrigText) && ((DV_DOUBLE_FLOAT == DV_TYPE_OF (rvr->rvrFixedValue)) || DV_SINGLE_FLOAT == DV_TYPE_OF (rvr->rvrFixedValue) || DV_NUMERIC == DV_TYPE_OF (rvr->rvrFixedValue)))
     goto use_temporary_literal;
-  if ((rvr->rvrDatatype == uname_xmlschema_ns_uri_hash_string) || (rvr->rvrDatatype != xsd_type_of_box ((caddr_t)(rvr->rvrFixedValue))))
+  if ((rvr->rvrDatatype == uname_xmlschema_ns_uri_hash_string) || (rvr->rvrDatatype != xsd_type_of_box ((caddr_t)(rvr->rvrFixedValue)))
+    || IS_GENERIC_DURATION (rvr->rvrFixedValue)) /* the plain value does not tell which duration it is */
     goto use_temporary_literal;
 
 use_sql_box:
@@ -8339,6 +8399,9 @@ ssg_print_retval_simple_expn (spar_sqlgen_t *ssg, SPART *gp, SPART *tree, ssg_va
         int bigtext, curr_arg_is_long = 0, prev_arg_is_long = 0, arg_ctr, arg_count = BOX_ELEMENTS (tree->_.funcall.argtrees);
         xqf_str_parser_desc_t *parser_desc;
         ssg_valmode_t native = sparp_rettype_of_function (ssg->ssg_sparp, tree->_.funcall.qname, tree);
+        /* MIN/MAX of a raw object returns the object's format, a stored box */
+        if (IS_BOX_POINTER (native) && !IS_BOX_POINTER (needed) && (native->qmfIsSubformatOfLong || native->qmfIsSubformatOfLongWhenEqToSql))
+          native = SSG_VALMODE_LONG;
         if (((SSG_VALMODE_SHORT_OR_LONG == needed) && ((SSG_VALMODE_LONG == native) || (SSG_VALMODE_NUM == native) || (SSG_VALMODE_BOOL == native))) ||
           ((SSG_VALMODE_NUM == needed) && ((SSG_VALMODE_SQLVAL == native) || (SSG_VALMODE_BOOL == native))) ||
           ((SSG_VALMODE_SQLVAL == needed) && ((SSG_VALMODE_NUM == native) || (SSG_VALMODE_BOOL == native))) ||
@@ -8375,7 +8438,7 @@ ssg_print_retval_simple_expn (spar_sqlgen_t *ssg, SPART *gp, SPART *tree, ssg_va
               {
                 ssg_puts (" CAST (");
                 ssg->ssg_indent++;
-                ssg_print_retval_simple_expn (ssg, gp, tree->_.funcall.argtrees[0], SSG_VALMODE_SQLVAL, NULL_ASNAME);
+                ssg_print_retval_simple_expn (ssg, gp, tree->_.funcall.argtrees[0], ssg_xqf_cast_arg_valmode (ssg, parser_desc, tree->_.funcall.argtrees[0]), NULL_ASNAME);
                 ssg->ssg_indent--;
                 ssg_puts_with_comment (" AS ", "xqf parser simple retval");
                 ssg_puts (parser_desc->p_sql_cast_type);
@@ -8986,6 +9049,41 @@ ssg_print_ft_predicate (spar_sqlgen_t *ssg, SPART *gp, SPART *tree, SPART *ft_pr
   args = ft_pred->_.funcall.argtrees;
   ft_arg1 = args[1];
   argcount = BOX_ELEMENTS (args);
+  if (uname_bif_c_knnSimilar == ft_type)
+    {
+      SPART *idx = NULL, *lim = NULL;
+      for (argctr = 2; argctr + 1 < argcount; argctr += 2)
+        {
+          if (INDEX_L == (ptrlong)(args[argctr]))
+            idx = args[argctr+1];
+          else if (LIMIT_L == (ptrlong)(args[argctr]))
+            lim = args[argctr+1];
+        }
+      ssg_puts ("knnSimilar (");
+      ssg_prin_id (ssg, ft_alias);
+      ssg_puts (".");
+      ssg_prin_id (ssg, qmft->qmvftColumnName);
+      ssg_puts (", ");
+      if (DV_STRING == DV_TYPE_OF (ft_arg1))
+        ssg_print_box_as_sql_atom (ssg, (ccaddr_t)ft_arg1, SQL_ATOM_UTF8_ONLY);
+      else
+        ssg_print_scalar_expn (ssg, ft_arg1, SSG_VALMODE_SQLVAL, NULL);
+      if (NULL != idx)
+        {
+          const char *iri = (const char *)(SPAR_LIT_OR_QNAME_VAL (idx));
+          if (NULL == iri)
+            spar_error (ssg->ssg_sparp, "The INDEX option of bif:knnSimilar should be an IRI naming the index");
+          ssg_puts (", ");
+          ssg_print_box_as_sql_atom (ssg, t_box_dv_short_string (iri), SQL_ATOM_UTF8_ONLY);
+        }
+      if (NULL != lim)
+        {
+          ssg_puts (", ");
+          ssg_print_scalar_expn (ssg, lim, SSG_VALMODE_SQLVAL, NULL);
+        }
+      ssg_puts (")");
+      return;
+    }
   contains_in_rdf_quad = (uname_bif_c_contains == tree->_.triple.ft_type) &&
     !strcmp ("DB.DBA.RDF_QUAD", tree->_.triple.tc_list[0]->tc_qm->qmTableName);
   if (!ft_type_is_geo)
@@ -9015,8 +9113,88 @@ ssg_print_ft_predicate (spar_sqlgen_t *ssg, SPART *gp, SPART *tree, SPART *ft_pr
         case OFFBAND_L:		ssg_puts (", OFFBAND, ");	goto contains_prin_id; /* see below */
         case SCORE_L:		ssg_puts (", SCORE, ");		goto contains_prin_id; /* see below */
         case SCORE_LIMIT_L:	ssg_puts (", SCORE_LIMIT, ");	goto contains_print_scalar; /* see below */
+        case DISTANCE_L:
+          {
+            /* DISTANCE is only valid with FUZZY 'levenshtein'.
+             * Scan the args for the FUZZY option and validate. */
+            int fuzzy_argctr;
+            int has_fuzzy = 0;
+            int is_levenshtein = 0;
+            for (fuzzy_argctr = 2; fuzzy_argctr < argcount; fuzzy_argctr += 2)
+              {
+                if ((ptrlong)args[fuzzy_argctr] == FUZZY_L)
+                  {
+                    SPART *fuzzy_val = args[fuzzy_argctr+1];
+                    has_fuzzy = 1;
+                    if (SPAR_LIT == SPART_TYPE (fuzzy_val) && DV_STRING == DV_TYPE_OF (fuzzy_val->_.lit.val))
+                      {
+                        if (0 == stricmp (fuzzy_val->_.lit.val, "levenshtein"))
+                          is_levenshtein = 1;
+                      }
+                    break;
+                  }
+              }
+            if (!has_fuzzy)
+              spar_error (ssg->ssg_sparp, "DISTANCE option requires FUZZY 'levenshtein'");
+            if (!is_levenshtein)
+              spar_error (ssg->ssg_sparp, "DISTANCE option is only valid with "
+                  "FUZZY 'levenshtein'; use SIMILARITY for jaro_winkler or ngram_cosine");
+          }
+          ssg_puts (", DISTANCE, ");	goto contains_prin_id; /* see below */
+        case SIMILARITY_L:
+          {
+            /* SIMILARITY requires a FUZZY option to be meaningful. */
+            int fuzzy_argctr;
+            int has_fuzzy = 0;
+            for (fuzzy_argctr = 2; fuzzy_argctr < argcount; fuzzy_argctr += 2)
+              {
+                if ((ptrlong)args[fuzzy_argctr] == FUZZY_L)
+                  { has_fuzzy = 1; break; }
+              }
+            if (!has_fuzzy)
+              spar_error (ssg->ssg_sparp, "SIMILARITY option requires a FUZZY option");
+          }
+          ssg_puts (", SIMILARITY, ");	goto contains_prin_id; /* see below */
         case GEO_L:		ssg_puts (", GEO, ");		goto contains_print_scalar; /* see below */
         case PRECISION_L:	ssg_puts (", PRECISION, ");	goto contains_print_scalar; /* see below */
+        case FUZZY_L:
+          {
+            SPART *fuzzy_val = args[argctr+1];
+            if (SPAR_LIT == SPART_TYPE (fuzzy_val) && DV_STRING == DV_TYPE_OF (fuzzy_val->_.lit.val))
+              {
+                caddr_t algo = fuzzy_val->_.lit.val;
+                if (stricmp (algo, "jaro_winkler") != 0
+                    && stricmp (algo, "levenshtein") != 0
+                    && stricmp (algo, "ngram_cosine") != 0)
+                  spar_error (ssg->ssg_sparp, "Invalid FUZZY algorithm '%s'. "
+                      "Valid algorithms: 'jaro_winkler', 'levenshtein', 'ngram_cosine'", algo);
+              }
+            else if (!SPAR_IS_LIT (fuzzy_val))
+              spar_error (ssg->ssg_sparp, "FUZZY option requires a string literal "
+                  "algorithm name ('jaro_winkler', 'levenshtein', or 'ngram_cosine')");
+          }
+          ssg_puts (", FUZZY, ");	goto contains_print_scalar; /* see below */
+        case FUZZY_THRESHOLD_L:
+          {
+            SPART *thr_val = args[argctr+1];
+            if (!SPAR_IS_LIT (thr_val))
+              spar_error (ssg->ssg_sparp, "FUZZY_THRESHOLD option requires a numeric literal");
+          }
+          ssg_puts (", FUZZY_THRESHOLD, "); goto contains_print_scalar; /* see below */
+        case FUZZY_N_L:
+          {
+            SPART *n_val = args[argctr+1];
+            if (!SPAR_IS_LIT (n_val))
+              spar_error (ssg->ssg_sparp, "FUZZY_N option requires an integer literal");
+          }
+          ssg_puts (", FUZZY_N, ");	goto contains_print_scalar; /* see below */
+        case FUZZY_PREFIX_L:
+          {
+            SPART *pf_val = args[argctr+1];
+            if (!SPAR_IS_LIT (pf_val))
+              spar_error (ssg->ssg_sparp, "FUZZY_PREFIX option requires an integer literal (1-4)");
+          }
+          ssg_puts (", FUZZY_PREFIX, "); goto contains_print_scalar; /* see below */
         default:
           if (SPAR_FT_TYPE_IS_GEO (ft_type))
             {
@@ -9104,7 +9282,10 @@ ssg_print_fake_self_join_subexp (spar_sqlgen_t *ssg, SPART *gp, SPART ***tree_se
               SPART *val = tree->_.triple.options[optctr+1];
               switch ((ptrlong)(tree->_.triple.options[optctr]))
                 {
-                case OFFBAND_L: case SCORE_L:
+                case OFFBAND_L: case SCORE_L: case DISTANCE_L: case SIMILARITY_L:
+                  if (((DISTANCE_L == (ptrlong)(tree->_.triple.options[optctr])) || (SIMILARITY_L == (ptrlong)(tree->_.triple.options[optctr])))
+                    && (uname_bif_c_knnSimilar != tree->_.triple.ft_type) && (uname_bif_c_contains != tree->_.triple.ft_type))
+                    break;
                   if (NULL != colcodes)
                     ssg_puts (", ");
                   else
@@ -9112,6 +9293,12 @@ ssg_print_fake_self_join_subexp (spar_sqlgen_t *ssg, SPART *gp, SPART ***tree_se
                       ssg_puts (" (SELECT ");
                       if (NULL != lim)
                         ssg_print_limofs_expn (ssg, lim, NULL);
+                    }
+                  if (uname_bif_c_knnSimilar == tree->_.triple.ft_type)
+                    {
+                      /* knnSimilar's outputs are the SIMILARITY and DISTANCE virtual columns of the quad alias */
+                      ssg_prin_id (ssg, sub_tabid);
+                      ssg_puts ((SCORE_L == (ptrlong)(tree->_.triple.options[optctr])) ? ".SIMILARITY AS " : ".DISTANCE AS ");
                     }
                   ssg_prin_id (ssg, val->_.var.vname);
                 }
@@ -9308,6 +9495,312 @@ from_printed:
   ssg->ssg_indent--;
 }
 
+#define SSG_VS_GRAPH_COL_NONE	0	/*!< the search gives no graph: the graph is a constant or nothing reads it */
+#define SSG_VS_GRAPH_COL_FIXED	1	/*!< the graph is a variable fixed to one IRI: searched in it, given as a constant */
+#define SSG_VS_GRAPH_COL_SET	2	/*!< the graph is a variable: searched in a set of graphs, given per hit */
+
+static void
+ssg_print_vector_search_table_exp (spar_sqlgen_t *ssg, SPART *gp, SPART *tree, int pass)
+{
+  caddr_t tabid = tree->_.triple.tabid;
+  SPART *graph = tree->_.triple.tr_graph;
+  SPART *subject = tree->_.triple.tr_subject;
+  SPART *object = tree->_.triple.tr_object;
+  SPART **options = tree->_.triple.options;
+  caddr_t subject_alias = NULL;
+  caddr_t index_iri = NULL;
+  SPART *index_list = NULL;
+  int index_all = 0;
+  int index_opt_count = 0;
+  caddr_t ranking_mode = NULL;
+  int ranking_opt_count = 0;
+  ccaddr_t required_graph_iri = NULL;
+  SPART *score_var = NULL;
+  SPART *distance_var = NULL;
+  SPART *score_limit_expn = NULL;
+  SPART *distance_limit_expn = NULL;
+  SPART *limit_expn = NULL;
+  SPART *ef_search_expn = NULL;
+  int graph_spart_type;
+  int print_score_limit_arg, print_distance_limit_arg, print_required_graph_arg;
+  int multi;
+  int opt_ctr;
+  int graph_col = SSG_VS_GRAPH_COL_NONE;
+  int graph_mode = 1;
+  SPART *graphs_expn = NULL;
+  (void) gp;
+  graph_spart_type = (NULL == graph) ? 0 : spar_plain_const_value_of_tree (graph, &required_graph_iri);
+  /* When the rest of the query reads the graph of a hit -- GRAPH ?g, or a
+     default graph of FROM graphs, whose G is filtered -- the search is given
+     the graphs it may return hits from, so that `limit` counts hits in them,
+     and gives the graph of each hit: one row per graph for GRAPH ?g, one row
+     per hit for the default graph, which is the merge of its graphs.  The
+     graphs are the FROM NAMED or the FROM ones, as for free-text search
+     (RDF_OBJ_PATCH_CONTAINS_BY_MANY_GRAPHS), the value of a graph variable bound
+     from outside, or any graph.  A constant graph, a variable fixed to one, and
+     the default graph with no FROM keep the search as it was. */
+  if ((NULL != graph) && SPAR_IS_BLANK_OR_VAR (graph))
+    {
+      int is_dflt = SPART_IS_DEFAULT_GRAPH_BLANK (graph);
+      sparp_sources_t *src = &(ssg->ssg_sparp->sparp_env->spare_src);
+      if (SPAR_QNAME == graph_spart_type)
+        graph_col = (is_dflt ? SSG_VS_GRAPH_COL_NONE : SSG_VS_GRAPH_COL_FIXED);
+      else if (!is_dflt && (SPART_VARR_GLOBAL & graph->_.var.rvr.rvrRestrictions))
+        {
+          graph_col = SSG_VS_GRAPH_COL_SET;
+          graphs_expn = spar_make_funcall (ssg->ssg_sparp, 0, "bif:vector", (SPART **)t_list (1, graph));
+        }
+      else if (!is_dflt || src->ssrc_default_graphs_listed)
+        {
+          dk_set_t good_expns = NULL;
+          DO_SET (SPART *, g_src, (is_dflt ? &(src->ssrc_default_graphs) : &(src->ssrc_named_graphs)))
+            {
+              if (!((SPART_GRAPH_NOT_FROM == g_src->_.graph.subtype) || (SPART_GRAPH_NOT_NAMED == g_src->_.graph.subtype)))
+                t_set_push (&good_expns, g_src->_.graph.expn);
+            }
+          END_DO_SET()
+          graph_col = SSG_VS_GRAPH_COL_SET;
+          if (NULL != good_expns)
+            graphs_expn = spar_make_funcall (ssg->ssg_sparp, 0, "bif:vector", (SPART **)t_list_to_array (good_expns));
+          if (is_dflt && (NULL != good_expns))
+            graph_mode = 2;
+        }
+    }
+  if (SPAR_VARIABLE != SPART_TYPE (subject))
+    spar_error (ssg->ssg_sparp, "bif:vector_search requires a variable subject");
+  if (NULL != options)
+    {
+      for (opt_ctr = BOX_ELEMENTS (options) - 2; opt_ctr >= 0; opt_ctr -= 2)
+        {
+          ptrlong key = (ptrlong)(options[opt_ctr]);
+          SPART *val = options[opt_ctr + 1];
+          switch (key)
+            {
+            case INDEX_L:
+              /* One IRI, or the parenthesised list.  Counted rather than just
+                 assigned: the option list is a commalist, so a repeated bare
+                 `index` parses, and this loop runs BACKWARDS -- the first one
+                 written is the last one processed and used to be the only one
+                 searched.  Silently discarding an index the caller named is the
+                 bug this count turns into an error. */
+              index_opt_count++;
+              if (SPAR_LIST == SPART_TYPE (val))
+                index_list = val;
+              else
+                index_iri = SPAR_LIT_OR_QNAME_VAL (val);
+              break;
+            case INDEX_ALL_L: index_opt_count++; index_all = 1; break;
+            case RANKING_L: ranking_opt_count++; ranking_mode = (caddr_t)val; break;
+            case SCORE_L: score_var = val; break;
+            case DISTANCE_L: distance_var = val; break;
+            case SCORE_LIMIT_L: score_limit_expn = val; break;
+            case DISTANCE_LIMIT_L: distance_limit_expn = val; break;
+            case LIMIT_L: limit_expn = val; break;
+            case EF_SEARCH_L: ef_search_expn = val; break;
+            default: break;
+            }
+        }
+    }
+  if (index_opt_count > 1)
+    spar_error (ssg->ssg_sparp,
+      "bif:vector_search accepts one INDEX option; to search several indexes write them as one list, option (index (<a>, <b>)), or all of them with option (index *)");
+  if (ranking_opt_count > 1)
+    spar_error (ssg->ssg_sparp, "bif:vector_search accepts one RANKING option");
+  if (NULL != ranking_mode)
+    {
+      if (strcasecmp (ranking_mode, "raw") && strcasecmp (ranking_mode, "relevance"))
+        spar_error (ssg->ssg_sparp,
+          "Unsupported RANKING option \"%.100s\" for bif:vector_search; expected raw or relevance",
+          ranking_mode );
+    }
+  /* A single named index takes the path it has always taken, byte for byte.
+     RANKING is accepted there and needs no separate implementation: with one
+     index, ordering by rank within that index and ordering by raw score are the
+     same sequence. */
+  multi = (index_all || (NULL != index_list));
+  print_required_graph_arg = (SPAR_QNAME == graph_spart_type);
+  print_distance_limit_arg = ((NULL != distance_limit_expn) || print_required_graph_arg);
+  print_score_limit_arg = ((NULL != score_limit_expn) || print_distance_limit_arg);
+  if (SSG_TABLE_SELECT_PASS == pass)
+    {
+      quad_map_t *qm = tree->_.triple.tc_list[0]->tc_qm;
+      qm_value_t *subject_qmv = SPARP_FIELD_QMV_OF_QM (qm, SPART_TRIPLE_SUBJECT_IDX);
+      ccaddr_t subject_alias_name = subject->_.var.vname;
+      if ((NULL != subject_qmv) && (0 != BOX_ELEMENTS_0 (subject_qmv->qmvColumns)))
+        subject_alias_name = subject_qmv->qmvColumns[0]->qmvcColumnName;
+      subject_alias = ssg_triple_retval_alias (ssg, tree, SPART_TRIPLE_SUBJECT_IDX, 0, subject_alias_name);
+      ssg_puts (" (SELECT ");
+      ssg->ssg_indent++;
+      ssg_puts ("ann.result_entity_iid AS ");
+      ssg_prin_id (ssg, subject_alias);
+      if (SSG_VS_GRAPH_COL_NONE != graph_col)
+        {
+          qm_value_t *graph_qmv = SPARP_FIELD_QMV_OF_QM (qm, SPART_TRIPLE_GRAPH_IDX);
+          ccaddr_t graph_alias_name = "G";
+          if ((NULL != graph_qmv) && (0 != BOX_ELEMENTS_0 (graph_qmv->qmvColumns)))
+            graph_alias_name = graph_qmv->qmvColumns[0]->qmvcColumnName;
+          if (SSG_VS_GRAPH_COL_SET == graph_col)
+            ssg_puts (", ann.result_graph_iid AS ");
+          else
+            {
+              ssg_puts (", __i2idn (__bft (");
+              ssg_print_box_as_sql_atom (ssg, required_graph_iri, SQL_ATOM_UTF8_ONLY);
+              ssg_puts (", 1)) AS ");
+            }
+          ssg_prin_id (ssg, ssg_triple_retval_alias (ssg, tree, SPART_TRIPLE_GRAPH_IDX, 0, graph_alias_name));
+        }
+      if (NULL != score_var)
+        {
+          ssg_puts (", ann.result_score AS ");
+          ssg_prin_id (ssg, score_var->_.var.vname);
+        }
+      if (NULL != distance_var)
+        {
+          ssg_puts (", ann.result_distance AS ");
+          ssg_prin_id (ssg, distance_var->_.var.vname);
+        }
+      ssg_newline (0);
+      if (SSG_VS_GRAPH_COL_SET == graph_col)
+        {
+          /* One index, a list or `*` alike; every argument is listed, and one the
+             query does not give gets no predicate below, so it is NULL. */
+          ssg_puts (" FROM DB.DBA.VEC_INDEX_SEARCH_GRAPH_ROWS (idx_spec, ranking_mode, query_text, limit_count, ef_search,"
+            " score_limit, distance_limit, graphs, graph_mode)"
+            " (result_entity_iid any, result_distance double precision, result_score double precision, result_graph_iid any) ann");
+          goto args_printed;
+        }
+      if (multi)
+        {
+          /* A second table function rather than a widened first argument, so
+             the single-index statement above is emitted exactly as it was.
+             The list is resolved, checked for a shared model and metric, and
+             merged inside it -- and `*` is expanded there too, at EXECUTION
+             time: a compiled SPARQL plan is cached by query text, so a
+             wildcard expanded here would bake the first caller's set of
+             indexes into the plan every other caller then reuses. */
+          ssg_puts (" FROM DB.DBA.VEC_INDEX_SEARCH_ROWS_MULTI (idx_list, ranking_mode, query_text, limit_count, ef_search");
+        }
+      else
+        ssg_puts (" FROM DB.DBA.VEC_INDEX_SEARCH_ROWS (idx_iri, query_text, limit_count, ef_search");
+      if (print_score_limit_arg)
+        ssg_puts (", score_limit");
+      if (print_distance_limit_arg)
+        ssg_puts (", distance_limit");
+      if (print_required_graph_arg)
+        ssg_puts (", required_graph_iri");
+      ssg_puts (") ");
+      ssg_puts ("(result_entity_iid any, result_distance double precision, result_score double precision) ann");
+args_printed:
+      ssg_newline (0);
+      if (multi)
+        {
+          ssg_puts ((SSG_VS_GRAPH_COL_SET == graph_col) ? " WHERE idx_spec = " : " WHERE idx_list = ");
+          if (index_all)
+            ssg_puts ("'*'");
+          else
+            {
+              int iri_ctr, iri_count = BOX_ELEMENTS_0 (index_list->_.list.items);
+              ssg_puts ("vector (");
+              for (iri_ctr = 0; iri_ctr < iri_count; iri_ctr++)
+                {
+                  if (iri_ctr)
+                    ssg_puts (", ");
+                  ssg_print_box_as_sql_atom (ssg,
+                    SPAR_LIT_OR_QNAME_VAL (index_list->_.list.items[iri_ctr]), SQL_ATOM_UTF8_ONLY);
+                }
+              ssg_puts (")");
+            }
+          ssg_puts (" AND ranking_mode = ");
+          /* `*` orders by relevance rank unless told otherwise -- deliberately
+             not adaptively, and deliberately not by raw score.  The author of a
+             wildcard has chosen no indexes, so the set is whatever exists when
+             the query runs; rank is comparable across models by construction
+             and raw score is not.  An explicit list keeps raw score, which is
+             what one index already means. */
+          if (NULL != ranking_mode)
+            ssg_print_box_as_sql_atom (ssg, ranking_mode, SQL_ATOM_UTF8_ONLY);
+          else if (index_all)
+            ssg_puts ("'relevance'");
+          else
+            ssg_puts ("'raw'");
+        }
+      else
+        {
+          ssg_puts ((SSG_VS_GRAPH_COL_SET == graph_col) ? " WHERE idx_spec = " : " WHERE idx_iri = ");
+          if (NULL != index_iri)
+            ssg_print_box_as_sql_atom (ssg, index_iri, SQL_ATOM_UTF8_ONLY);
+          else
+            ssg_puts ("DB.DBA.VEC_INDEX_INFER_SEARCH_INDEX (NULL)");
+          if (SSG_VS_GRAPH_COL_SET == graph_col)
+            ssg_puts (" AND ranking_mode = 'raw'"); /* one index: rank and score are the same order */
+        }
+      ssg_puts (" AND query_text = ");
+      if (SPAR_LIT == SPART_TYPE (object))
+        ssg_print_box_as_sql_atom (ssg, SPAR_LIT_VAL (object), SQL_ATOM_UTF8_ONLY);
+      else
+        ssg_print_scalar_expn (ssg, object, SSG_VALMODE_SQLVAL, NULL_ASNAME);
+      ssg_puts (" AND limit_count = ");
+      if (NULL != limit_expn)
+        ssg_print_scalar_expn (ssg, limit_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+      else
+        ssg_puts ("10");
+      ssg_puts (" AND ef_search = ");
+      if (NULL != ef_search_expn)
+        ssg_print_scalar_expn (ssg, ef_search_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+      else
+        ssg_puts ("100");
+      /* A limit the query does not give gets no predicate at all, and the
+         procedure table passes NULL for it -- "no limit".  It is in the
+         argument list above only when an argument after it is.  Writing it
+         as `score_limit IS NULL` passed 0 instead: a procedure table takes an
+         argument from the other side of any predicate on the parameter
+         (sqlg_proc_table_params), and IS NULL has none.  Inside
+         GRAPH <g> { } that made distance_limit 0, and only exact matches
+         came back. */
+      if (NULL != score_limit_expn)
+        {
+          ssg_puts (" AND score_limit = ");
+          ssg_print_scalar_expn (ssg, score_limit_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+        }
+      if (NULL != distance_limit_expn)
+        {
+          ssg_puts (" AND distance_limit = ");
+          ssg_print_scalar_expn (ssg, distance_limit_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+        }
+      if (print_required_graph_arg)
+        {
+          /* the constant's value: a variable fixed to a graph has one too, where
+             SPAR_LIT_OR_QNAME_VAL (graph) gives 0 */
+          ssg_puts (" AND required_graph_iri = ");
+          ssg_print_box_as_sql_atom (ssg, required_graph_iri, SQL_ATOM_UTF8_ONLY);
+        }
+      if (SSG_VS_GRAPH_COL_SET == graph_col)
+        {
+          if (NULL != graphs_expn)
+            {
+              ssg_puts (" AND graphs = ");
+              ssg_print_scalar_expn (ssg, graphs_expn, SSG_VALMODE_SQLVAL, NULL_ASNAME);
+            }
+          ssg_puts ((2 == graph_mode) ? " AND graph_mode = 2" : " AND graph_mode = 1");
+        }
+      if (NULL != score_limit_expn)
+        {
+          ssg_puts (" AND ann.result_score >= ");
+          ssg_print_scalar_expn (ssg, score_limit_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+        }
+      if (NULL != distance_limit_expn)
+        {
+          ssg_puts (" AND ann.result_distance <= ");
+          ssg_print_scalar_expn (ssg, distance_limit_expn, SSG_VALMODE_NUM, NULL_ASNAME);
+        }
+      ssg->ssg_indent--;
+      ssg_newline (0);
+      ssg_puts (") AS ");
+      ssg_prin_id (ssg, tabid);
+      t_set_push (&(ssg->ssg_valid_ret_tabids), tabid);
+    }
+}
+
 static void
 ssg_print_triple_table_exp (spar_sqlgen_t *ssg, SPART *gp, SPART **trees, int tree_count, int pass)
 {
@@ -9323,6 +9816,11 @@ ssg_print_triple_table_exp (spar_sqlgen_t *ssg, SPART *gp, SPART **trees, int tr
     spar_internal_error (ssg->ssg_sparp, "ssg_" "print_table_exp(): qm_list does not contain exactly one qm");
 #endif
   qm = tc_list[0]->tc_qm;
+  if (tree->_.triple.ft_type == uname_bif_c_vector_search)
+    {
+      ssg_print_vector_search_table_exp (ssg, gp, tree, pass);
+      return;
+    }
   if (( 1 != tree_count) ||		/* IF fake self-join on pk or */
     (NULL == qm->qmTableName) ||	/* single table of non-plain triples or */
     (0 != tree->_.triple.ft_type) ||	/* triple with free-text predicate or */
@@ -9503,9 +10001,30 @@ ssg_prepare_sinv_template (spar_sqlgen_t *parent_ssg, SPART *sinv, SPART *gp, ca
       SPART **rvals = single_subq->_.req_top.retvals;
       int rset_len = BOX_ELEMENTS (rset_varnames);
       int rvals_len = BOX_ELEMENTS (rvals);
-      int vname_ctr, expn_ctr;
+      int vname_ctr, expn_ctr, eq_ctr, sub_ctr;
+      caddr_t *sent_varnames;
       if (rset_len != rvals_len)
         goto failed_single_subq_optimization; /* see below */
+      /* A FILTER of the gp, like FILTER (?v = <const>) or FILTER (isIRI (?v)), may have been eaten into a restriction of
+      the gp's equiv; the SELECT printed alone would not test it, so then the gp is printed in full, with its restrictions */
+      SPARP_FOREACH_GP_EQUIV (parent_ssg->ssg_sparp, gp, eq_ctr, eq)
+        {
+          ptrlong unprinted = eq->e_rvr.rvrRestrictions &
+            (SPART_VARR_CONFLICT | SPART_VARR_FIXED | SPART_VARR_IS_LIT | SPART_VARR_IS_IRI | SPART_VARR_IS_BLANK | SPART_VARR_IS_REF);
+          if (NULL != eq->e_subvalue_idxs)
+            {
+              DO_BOX_FAST (ptrlong, sub_idx, sub_ctr, eq->e_subvalue_idxs)
+                {
+                  unprinted &= ~(SPARP_EQUIV (parent_ssg->ssg_sparp, sub_idx)->e_rvr.rvrRestrictions);
+                }
+              END_DO_BOX_FAST;
+            }
+          if (unprinted)
+            goto failed_single_subq_optimization; /* see below */
+        }
+      END_SPARP_FOREACH_GP_EQUIV;
+/* Names the endpoint sends back: (?x AS ?alias) is printed as ?x to a SPARQL 1.0 endpoint (see ssg_sdprint_tree) */
+      sent_varnames = (caddr_t *)t_alloc_box (rset_len * sizeof (caddr_t), DV_ARRAY_OF_POINTER);
       for (vname_ctr = rset_len; vname_ctr--; /* no step */)
         {
           caddr_t rset_varname = rset_varnames[vname_ctr];
@@ -9530,10 +10049,28 @@ ssg_prepare_sinv_template (spar_sqlgen_t *parent_ssg, SPART *sinv, SPART *gp, ca
             }
           if (0 > expn_ctr)
             goto failed_single_subq_optimization; /* see below */
+          sent_varnames[vname_ctr] = rset_varname;
+          if ((SPAR_ALIAS == SPART_TYPE (rvals [expn_ctr])) && !rvals [expn_ctr]->_.alias.was_expanded
+            && !((SSG_SD_BI | SSG_SD_SPARQL11_MORE) & ssg->ssg_sd_flags) )
+            {
+              SPART *arg = rvals [expn_ctr];
+              while (SPAR_ALIAS == SPART_TYPE (arg))
+                arg = arg->_.alias.arg;
+              if ((SPAR_VARIABLE == SPART_TYPE (arg)) || (SPAR_BLANK_NODE_LABEL == SPART_TYPE (arg)))
+                sent_varnames[vname_ctr] = arg->_.var.vname;
+            }
+        }
+/* Two aliases of one variable would come back as one name twice */
+      for (vname_ctr = rset_len; vname_ctr--; /* no step */)
+        {
+          int vname_ctr2;
+          for (vname_ctr2 = vname_ctr; vname_ctr2--; /* no step */)
+            if (!strcmp (sent_varnames[vname_ctr], sent_varnames[vname_ctr2]))
+              goto failed_single_subq_optimization; /* see below */
         }
       if ((NULL != limit_expn) && (DV_LONG_INT == DV_TYPE_OF (limit_expn)) && (0 == sparp_req_top_has_limofs (single_subq)))
         single_subq->_.req_top.limit = limit_expn;
-      final_rset_varnames_ret[0] = sinv->_.sinv.rset_varnames;
+      final_rset_varnames_ret[0] = sent_varnames;
       ssg_sdprint_tree (ssg, single_subq);
       goto query_text_is_composed; /* see below */
 failed_single_subq_optimization: ;
@@ -9737,6 +10274,8 @@ ssg_print_sinv_table_exp (spar_sqlgen_t *ssg, SPART *gp, int pass)
           ssg_putchar (',');
           ssg_print_scalar_expn (ssg, sinv->_.sinv.iri_params[ctr+1], SSG_VALMODE_LONG, NULL_ASNAME);
         }
+      if (sinv->_.sinv.silent) /* DB.DBA.SPARQL_SINV_IMP makes a failed call one solution with no bindings */
+        ssg_puts (len ? ", 'silent', 1" : "'silent', 1");
       ssg_putchar (')');
 /* The order of printing parameters here is important because ssg_prepare_sinv_template() has a side effect:
 if sinv->_.sinv.rset_varnames is empty then it uses ?stubvarXX in the printed result set in irder to provide compatibility with obsolete SPARQL endpoints.
@@ -10446,7 +10985,8 @@ retval_list_complete:
            save_where_l_text = ssg->ssg_where_l_text;
            ssg->ssg_where_l_printed = 0;
            ssg->ssg_where_l_text = " WHERE";
-           ssg_print_binv_table_exp (ssg, member, SSG_TABLE_PVIEW_PARAM_PASS);
+           /* the rows of VALUES are bound in its WHERE pass, it has no pview params */
+           ssg_print_binv_table_exp (ssg, member, SSG_TABLE_WHERE_PASS);
            ssg->ssg_where_l_printed = save_where_l_printed;
            ssg->ssg_where_l_text = save_where_l_text;
            goto end_of_where_list; /* see below */
@@ -10573,23 +11113,28 @@ void
 ssg_print_orderby_item (spar_sqlgen_t *ssg, SPART *gp, SPART *oby_itm)
 {
   ssg_valmode_t native = sparp_expn_native_valmode (ssg->ssg_sparp, oby_itm->_.oby.expn);
-  int use_rdf_star_order_key =
-    ((SSG_VALMODE_LONG == native) || (SSG_VALMODE_SHORT_OR_LONG == native) ||
-      (IS_BOX_POINTER (native) &&
-        (native->qmfIsSubformatOfLong || native->qmfIsSubformatOfLongWhenEqToSql)));
-  if (use_rdf_star_order_key)
+  const char *dir = (DESC_L == oby_itm->_.oby.direction) ? " DESC" : " ASC";
+  int use_order_rank = 0;
+  /* Only a query that builds triple terms needs the kind of term as a sort key. */
+  if (ssg->ssg_sparp->sparp_query_uses_triple_terms)
     {
-      ssg_puts (" DB.DBA.RDF_STAR_ORDER_KEY (");
+      rdf_val_range_t expn_rvr;
+      sparp_get_expn_rvr (ssg->ssg_sparp, oby_itm->_.oby.expn, &expn_rvr, 0);
+      use_order_rank = (0 != (expn_rvr.rvrRestrictions & SPART_VARR_IS_TRIPLE_TERM)) ||
+        (SSG_VALMODE_LONG == native) || (SSG_VALMODE_SHORT_OR_LONG == native) ||
+        (IS_BOX_POINTER (native) &&
+          (native->qmfIsSubformatOfLong || native->qmfIsSubformatOfLongWhenEqToSql));
+    }
+  if (use_order_rank)
+    {
+      ssg_puts (" __rdf_order_rank (");
       ssg_print_retval_simple_expn (ssg, gp, oby_itm->_.oby.expn, SSG_VALMODE_SQLVAL, NULL_ASNAME);
       ssg_puts (")");
+      ssg_puts (dir);
+      ssg_puts (",");
     }
-  else
-    ssg_print_retval_simple_expn (ssg, gp, oby_itm->_.oby.expn, SSG_VALMODE_SQLVAL, NULL_ASNAME);
-  switch (oby_itm->_.oby.direction)
-    {
-    case 0: case ASC_L: ssg_puts (" ASC"); break;
-    case DESC_L: ssg_puts (" DESC"); break;
-    }
+  ssg_print_retval_simple_expn (ssg, gp, oby_itm->_.oby.expn, SSG_VALMODE_SQLVAL, NULL_ASNAME);
+  ssg_puts (dir);
 }
 
 void
@@ -10628,6 +11173,10 @@ ssg_print_t_options_of_select (spar_sqlgen_t *ssg)
           sprintf (buf, " T_DIRECTION %ld", (long)((ptrlong)val));
           ssg_puts (buf);
           break;
+        case T_SHORTEST_K_GROUPS_L:
+          sprintf (buf, " T_SHORTEST_K_GROUPS %ld", (long)((ptrlong)val));
+          ssg_puts (buf);
+          break;
         case T_END_FLAG_L:
           sprintf (buf, " T_END_FLAG %ld", (long)((ptrlong)val));
           ssg_puts (buf);
@@ -10638,6 +11187,7 @@ ssg_print_t_options_of_select (spar_sqlgen_t *ssg)
         case T_NO_CYCLES_L: ssg_puts (" T_NO_CYCLES"); break;
         case T_NO_ORDER_L: ssg_puts (" T_NO_ORDER"); break;
         case T_SHORTEST_ONLY_L: ssg_puts (" T_SHORTEST_ONLY"); break;
+        case T_TRAIL_L: ssg_puts (" T_TRAIL"); break;
         case T_FINAL_AS_L: spar_error (ssg->ssg_sparp, "Option T_FINAL_AS is not supported in SPARQL in this version of Virtuoso"); break;
         default: break;
         }

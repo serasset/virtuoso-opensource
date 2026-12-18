@@ -687,6 +687,7 @@ create procedure DB.DBA.RDF_GLOBAL_RESET (in hard integer := 0)
       --log_text ('__rdf_twobyte_cache_zap()');
       delete from DB.DBA.VTLOG_DB_DBA_RDF_OBJ;
       delete from DB.DBA.RDF_OBJ_RO_FLAGS_WORDS;
+      DB.DBA.RDF_OBJ_VEC_INDEX_RESET_ALL ();
       sequence_set ('RDF_URL_IID_NAMED', 1000000, 0);
       sequence_set ('RDF_URL_IID_BLANK', iri_id_num (min_bnode_iri_id ()), 0);
       sequence_set ('RDF_URL_IID_NAMED_BLANK', iri_id_num (min_named_bnode_iri_id ()), 0);
@@ -1356,6 +1357,7 @@ new_long:
           values (id, chksm, v, dt_and_lang);
           set triggers on;
         }
+      DB.DBA.RDF_OBJ_VEC_LOG_ADD (id, dt_and_lang);
       if (ro_id_dict is not null)
 	{
 	  dict_put (ro_id_dict, id, 1);
@@ -1410,6 +1412,7 @@ new_short:
           values (id, v, 0, dt_and_lang);
           set triggers on;
         }
+      DB.DBA.RDF_OBJ_VEC_LOG_ADD (id, dt_and_lang);
       insert into DB.DBA.RO_START (RS_START, RS_DT_AND_LANG, RS_RO_ID)
         values (subseq (v, 0, case when length (v) > 10 then 10 else length (v) end), dt_and_lang, rdf_box (0, 257, 257, id, 0));
       if (ro_id_dict is not null)
@@ -1532,6 +1535,13 @@ retry_unrdf:
           v := rdf_box_data (v);
           goto retry_unrdf;
         }
+      -- a parsed duration is stored as ttlp stores it, by its declared type
+      if (dt_iid is not null and lang is null)
+        {
+          dt_twobyte := DB.DBA.RDF_TWOBYTE_OF_DATATYPE (dt_iid);
+          if (dt_twobyte in (sys_stat ('rb_type__xsd:duration'), sys_stat ('rb_type__xsd:dayTimeDuration'), sys_stat ('rb_type__xsd:yearMonthDuration')))
+            return DB.DBA.RDF_OBJ_OF_SQLVAL (rdf_box (v, dt_twobyte, 257, 0, 1));
+        }
       -- dbg_obj_princ ('DB.DBA.RDF_MAKE_OBJ_OF_TYPEDSQLVAL() should accept only string representations of typed values, real arguments are ', v, dt_iid, lang);
       return v;
     }
@@ -1623,6 +1633,14 @@ create function DB.DBA.RDF_MAKE_OBJ_OF_TYPEDSQLVAL_STRINGS (
             }
           return parsed;
         }
+      -- A language tag makes a literal rdf:langString, or rdf:dirLangString with
+      -- a direction; a SPARQL result that names that datatype beside the
+      -- language, as Virtuoso's do, is a literal with a language.
+      if (isstring (o_lang) and o_lang <> ''
+          and (o_type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+            or o_type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString'))
+        return DB.DBA.RDF_MAKE_OBJ_OF_TYPEDSQLVAL (
+          o_val, NULL, o_lang );
       return DB.DBA.RDF_MAKE_OBJ_OF_TYPEDSQLVAL (
         o_val,
         iri_to_id (o_type),
@@ -1702,7 +1720,8 @@ create function DB.DBA.RDF_LANGUAGE_OF_OBJ (in shortobj any array, in dflt varch
   -- dbg_obj_princ ('DB.DBA.RDF_LANGUAGE_OF_OBJ (', shortobj, ') found twobyte ', twobyte);
   if (257 = twobyte)
     return dflt;
-  return coalesce ((select RL_ID from DB.DBA.RDF_LANGUAGE where RL_TWOBYTE = twobyte), 
+  -- not a select from DB.DBA.RDF_LANGUAGE: compiled for a SPARQL user without SPARQL_SELECT_RAW that is refused
+  return coalesce (__rdf_lang_of_twobyte (twobyte),
      signal ('RDFXX', sprintf ('Unknown language in DB.DBA.RDF_LANGUAGE_OF_OBJ, bad string "%s"', cast (shortobj as varchar))));
 }
 ;
@@ -1739,7 +1758,7 @@ create function DB.DBA.RDF_STRSQLVAL_OF_OBJ (in shortobj any) -- DEPRECATED
 }
 ;
 
-create function DB.DBA.RDF_OBJ_OF_LONG (in longobj any) returns any
+create function DB.DBA.RDF_OBJ_OF_LONG (in longobj any) returns any array
 {
   declare t int;
   t := __tag (longobj);
@@ -1771,24 +1790,39 @@ create function DB.DBA.RDF_OBJ_OF_LONG (in longobj any) returns any
 create function DB.DBA.RDF_OBJ_OF_SQLVAL (in v any) returns any array
 {
   declare t int;
+  declare res any;
   t := __tag (v);
   if (not (t in (__tag of varchar, __tag of long varchar handle, __tag of UNAME, __tag of nvarchar)))
     {
       if (__tag of rdf_box = __tag(v) and 0 = rdf_box_ro_id (v))
-        return DB.DBA.RDF_OBJ_ADD (257, v, 257);
-      if (__tag (v) = 195 and length (v) = 2) -- XXX: generic duration
-        return DB.DBA.RDF_OBJ_ADD (sys_stat ('rb_type__xsd:duration'), serialize (v), 257);
-      return v;
+        {
+          -- a typed duration goes to the same RDF_OBJ row as ttlp makes of it
+          if (__tag (rdf_box_data (v)) = 195 and length (rdf_box_data (v)) = 2)
+            res := DB.DBA.RDF_OBJ_ADD (case rdf_box_type (v) when 257 then __rdf_duration_twobyte (rdf_box_data (v)) else rdf_box_type (v) end, serialize (rdf_box_data (v)), 257);
+          else
+            res := DB.DBA.RDF_OBJ_ADD (257, v, 257);
+        }
+      else if (__tag (v) = 195 and length (v) = 2) -- XXX: generic duration
+        res := DB.DBA.RDF_OBJ_ADD (__rdf_duration_twobyte (v), serialize (v), 257);
+      else
+        res := v;
     }
-  if (__tag of UNAME = t)
-    return __i2id (v);
-  if (isstring (v) and bit_and (__box_flags (v), 1))
-    return __i2id (v);
-  if (__tag of nvarchar = t)
-    v := charset_recode (v, '_WIDE_', 'UTF-8');
-  else if (t = __tag of long varchar handle)
-    v := cast (v as varchar);
-  return DB.DBA.RDF_OBJ_ADD (257, v, 257);
+  else
+    {
+      if (__tag of UNAME = t)
+        return __i2id (v);
+      if (isstring (v) and bit_and (__box_flags (v), 1))
+        return __i2id (v);
+      if (__tag of nvarchar = t)
+        v := charset_recode (v, '_WIDE_', 'UTF-8');
+      else if (t = __tag of long varchar handle)
+        v := cast (v as varchar);
+      res := DB.DBA.RDF_OBJ_ADD (257, v, 257);
+    }
+  -- a literal with an RDF_OBJ row is the id-only box O holds, so stored and computed values are one key
+  if (__tag of rdf_box = __tag (res) and rdf_box_ro_id (res) > 0 and rdf_box_type (res) >= 257)
+    return rdf_box_from_ro_id (rdf_box_ro_id (res));
+  return res;
 }
 ;
 
@@ -1836,7 +1870,7 @@ create function DB.DBA.RDF_MAKE_LONG_OF_LITERAL (in v any) returns any
 ;
 
 
-create function DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (in v any, in dt_iid IRI_ID, in lang varchar) returns any
+create function DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (in v any, in dt_iid IRI_ID, in lang varchar, in find_stored integer := 0) returns any
 {
   declare t, dt_twobyte, lang_twobyte int;
   declare res any;
@@ -1889,7 +1923,7 @@ create function DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (in v any, in dt_iid IRI_ID,
     lang_twobyte := DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (lang);
   else
     lang_twobyte := 257;
-  res := rdf_box (v, dt_twobyte, lang_twobyte, 0, 1);
+  res := rdf_box (v, dt_twobyte, lang_twobyte, case when find_stored then -1 else 0 end, 1);
   return res;
 }
 ;
@@ -1910,6 +1944,11 @@ create function DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL_STRINGS (
               DB.DBA.RDF_TWOBYTE_OF_DATATYPE (iri_to_id (o_type)));
           return parsed;
         }
+      -- As in DB.DBA.RDF_MAKE_OBJ_OF_TYPEDSQLVAL_STRINGS: keep the language.
+      if (__tag (o_lang) in (__tag of varchar, __tag of UNAME) and o_lang <> ''
+          and (o_type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+            or o_type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString'))
+        return DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (o_val, NULL, o_lang);
       return DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (
         o_val,
         iri_to_id (o_type),
@@ -2459,11 +2498,15 @@ create function DB.DBA.rdf_strdt_impl (in str varchar, in dt_iri any)
   if (parsed is not null)
     {
       if (__tag of rdf_box = __tag (parsed))
-        rdf_box_set_type (parsed,
-          DB.DBA.RDF_TWOBYTE_OF_DATATYPE (dt_iid));
+        {
+          if (__tag of varchar = __tag (rdf_box_data (parsed)))
+            return rdf_box (rdf_box_data (parsed), DB.DBA.RDF_TWOBYTE_OF_DATATYPE (dt_iid), 257, -1, 1);
+          rdf_box_set_type (parsed,
+            DB.DBA.RDF_TWOBYTE_OF_DATATYPE (dt_iid));
+        }
       return parsed;
     }
-  return DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (str, dt_iid, null);
+  return DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL (str, dt_iid, null, 1);
 }
 ;
 
@@ -2471,7 +2514,7 @@ create function DB.DBA.rdf_strlang_impl (in str any, in lang any)
 {
   declare t integer;
   lang := cast (lang as varchar);
-  if ((lang is null) or length(lang) = 0 or (regexp_match ('^(([a-z][a-z](-[A-Z][A-Z])?)|(x-[A-Za-z0-9]+))\044', lang) is null))
+  if ((lang is null) or length(lang) = 0 or not rdf_langtag_is_valid (lang))
     return null;
   if (is_rdf_box (str))
     str := rdf_box_data (str, 1);
@@ -2480,7 +2523,9 @@ create function DB.DBA.rdf_strlang_impl (in str any, in lang any)
     str := charset_recode (str, '_WIDE_', 'UTF-8');
   else if (__tag of varchar <> t)
     return null;
-  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (lang), 0, 1);
+  if (isstring (str) and bit_and (__box_flags (str), 1))
+    return null;
+  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (lang), -1, 1);
 }
 ;
 
@@ -2568,13 +2613,13 @@ create function DB.DBA.rdf_strlangdir_impl (in str any, in lang any, in dir any)
   if (__tag (dir) not in (__tag of varchar, __tag of nvarchar, __tag of UNAME))
     return null;
   lang := cast (lang as varchar);
-  dir := lower (cast (dir as varchar));
-  if ((lang is null) or (length (lang) = 0) or (regexp_match ('^(([a-z][a-z](-[A-Z][A-Z])?)|(x-[A-Za-z0-9]+))\044', lang) is null))
+  dir := cast (dir as varchar);
+  if ((lang is null) or (length (lang) = 0) or not rdf_langtag_is_valid (lang))
     return null;
   if ((dir is null) or (not (dir in ('ltr', 'rtl'))))
     return null;
   full_lang := concat (lang, '--', dir);
-  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (full_lang), 0, 1);
+  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (full_lang), -1, 1);
 }
 ;
 
@@ -2595,9 +2640,11 @@ create function DB.DBA.rdf_strdir_impl (in str any, in dir any)
     }
   if (dir is null or length(dir) = 0)
     return str;
+  if (not (dir in ('ltr', 'rtl')))
+    return null;
   declare full_lang varchar;
   full_lang := concat(chr(45), chr(45), dir);
-  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (full_lang), 0, 1);
+  return rdf_box (str, 257, DB.DBA.RDF_TWOBYTE_OF_LANGUAGE (full_lang), -1, 1);
 }
 ;
 
@@ -3198,7 +3245,7 @@ create procedure DB.DBA.TTLP_VALIDATE (in strg varchar, in base varchar, in grap
   declare old_log_mode integer;
   if (__tag of long varchar handle = __tag (strg))
     strg := cast (strg as varchar);
-  return rdf_load_turtle (strg, base, graph, flags,
+  return rdf_load_turtle (strg, base, graph, bit_or (flags, 2048),
     vector ('', '', '', '', '', '', report_cbk),
     app_env);
 }
@@ -3210,7 +3257,7 @@ create procedure DB.DBA.TTLP_VALIDATE_LOCAL_FILE (in strg varchar, in base varch
   declare old_log_mode integer;
   if (__tag of long varchar handle = __tag (strg))
      strg := cast (strg as varchar);
-  return rdf_load_turtle_local_file (strg, base, graph, flags,
+  return rdf_load_turtle_local_file (strg, base, graph, bit_or (flags, 2048),
     vector ('', '', '', '', '', '', report_cbk),
     app_env);
 }
@@ -4126,349 +4173,23 @@ create function DB.DBA.RDF_TRIPLES_TO_TTL_ENV (in tcount integer, in env_flags i
 }
 ;
 
--- RDF 1.2 CONSTRUCT serialization: fold reification patterns into triple-term IRIs.
--- Scans triples for generated blank-node reifier rdf:reifies urn:rdf-star:triple:... patterns.
--- Replaces generated reifier subjects/objects with triple-term IRIs.
--- Removes rdf:reifies triples only when they are support rows for rewritten triples.
-create procedure DB.DBA.RDF_TRIPLES_FOLD_TRIPLE_TERMS (inout triples any)
-{
-  declare tcount, tctr, new_count integer;
-  declare reifies_iri varchar;
-  declare reifier_to_tt, reifier_use_count any;
-  declare new_triples any;
-
-  tcount := length (triples);
-  if (0 = tcount) return;
-
-  reifies_iri := 'http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies';
-  reifier_to_tt := dict_new (__min (tcount, 256));
-  reifier_use_count := dict_new (__min (tcount, 256));
-
-  -- Pass 1: Find rdf:reifies triples and build generated-reifier -> triple-term IRI mapping
-  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
-    {
-      declare s_str, s_key, p_str, o_str varchar;
-      p_str := cast (triples[tctr][1] as varchar);
-      if (p_str = reifies_iri)
-        {
-          o_str := cast (triples[tctr][2] as varchar);
-          if (o_str is not null and length (o_str) > 20 and "LEFT" (o_str, 20) = 'urn:rdf-star:triple:')
-            {
-              s_str := cast (triples[tctr][0] as varchar);
-              s_key := null;
-              if (s_str is not null)
-                {
-                  if ("LEFT" (s_str, 9) = 'nodeID://')
-                    s_key := concat ('bn:', subseq (s_str, 9));
-                  else if ("LEFT" (s_str, 2) = '_:')
-                    {
-                      s_key := subseq (s_str, 2);
-                      if ("LEFT" (s_key, 1) = 'v')
-                        s_key := subseq (s_key, 1);
-                      s_key := concat ('bn:', s_key);
-                    }
-                }
-              if (s_key is not null)
-                dict_put (reifier_to_tt, s_key, o_str);
-            }
-        }
-    }
-
-  if (0 = dict_size (reifier_to_tt)) return;
-
-  -- Pass 1b: Count non-rdf:reifies usage of mapped reifier bnodes.
-  -- If a reifier is only present in rdf:reifies triples, keep those triples.
-  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
-    {
-      declare s_str, s_key, p_str, o_str, o_key varchar;
-      declare use_count integer;
-      p_str := cast (triples[tctr][1] as varchar);
-      if (p_str = reifies_iri)
-        goto next_use_count;
-      s_str := cast (triples[tctr][0] as varchar);
-      s_key := null;
-      if (s_str is not null)
-        {
-          if ("LEFT" (s_str, 9) = 'nodeID://')
-            s_key := concat ('bn:', subseq (s_str, 9));
-          else if ("LEFT" (s_str, 2) = '_:')
-            {
-              s_key := subseq (s_str, 2);
-              if ("LEFT" (s_key, 1) = 'v')
-                s_key := subseq (s_key, 1);
-              s_key := concat ('bn:', s_key);
-            }
-        }
-      if (s_key is not null and dict_get (reifier_to_tt, s_key, null) is not null)
-        {
-          use_count := cast (dict_get (reifier_use_count, s_key, 0) as integer);
-          dict_put (reifier_use_count, s_key, use_count + 1);
-        }
-      o_str := cast (triples[tctr][2] as varchar);
-      o_key := null;
-      if (o_str is not null)
-        {
-          if ("LEFT" (o_str, 9) = 'nodeID://')
-            o_key := concat ('bn:', subseq (o_str, 9));
-          else if ("LEFT" (o_str, 2) = '_:')
-            {
-              o_key := subseq (o_str, 2);
-              if ("LEFT" (o_key, 1) = 'v')
-                o_key := subseq (o_key, 1);
-              o_key := concat ('bn:', o_key);
-            }
-        }
-      if (o_key is not null and dict_get (reifier_to_tt, o_key, null) is not null)
-            {
-              use_count := cast (dict_get (reifier_use_count, o_key, 0) as integer);
-              dict_put (reifier_use_count, o_key, use_count + 1);
-            }
-      next_use_count: ;
-    }
-
-  -- Pass 2: Rewrite non-rdf:reifies triples and remove only consumed support rdf:reifies triples
-  new_triples := make_array (tcount, 'any');
-  new_count := 0;
-
-  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
-    {
-      declare s_val, p_val, o_val any;
-      declare s_str, s_key, p_str, o_str, o_key, replacement varchar;
-      declare use_count integer;
-      s_val := triples[tctr][0];
-      p_val := triples[tctr][1];
-      o_val := triples[tctr][2];
-      s_str := cast (s_val as varchar);
-      p_str := cast (p_val as varchar);
-
-      if (p_str = reifies_iri)
-        {
-          s_key := null;
-          if (s_str is not null)
-            {
-              if ("LEFT" (s_str, 9) = 'nodeID://')
-                s_key := concat ('bn:', subseq (s_str, 9));
-              else if ("LEFT" (s_str, 2) = '_:')
-                {
-                  s_key := subseq (s_str, 2);
-                  if ("LEFT" (s_key, 1) = 'v')
-                    s_key := subseq (s_key, 1);
-                  s_key := concat ('bn:', s_key);
-                }
-            }
-          if (s_key is not null and dict_get (reifier_to_tt, s_key, null) is not null)
-            {
-              use_count := cast (dict_get (reifier_use_count, s_key, 0) as integer);
-              if (use_count > 0)
-                goto next_tt_triple;
-            }
-          -- Keep explicit rdf:reifies rows when the reifier is not consumed elsewhere.
-          if (length (triples[tctr]) > 3)
-            new_triples[new_count] := vector (s_val, p_val, o_val, triples[tctr][3]);
-          else
-            new_triples[new_count] := vector (s_val, p_val, o_val);
-          new_count := new_count + 1;
-          goto next_tt_triple;
-        }
-
-      -- Replace generated reifier subject with triple-term IRI
-      s_key := null;
-      if (s_str is not null)
-        {
-          if ("LEFT" (s_str, 9) = 'nodeID://')
-            s_key := concat ('bn:', subseq (s_str, 9));
-          else if ("LEFT" (s_str, 2) = '_:')
-            {
-              s_key := subseq (s_str, 2);
-              if ("LEFT" (s_key, 1) = 'v')
-                s_key := subseq (s_key, 1);
-              s_key := concat ('bn:', s_key);
-            }
-        }
-      replacement := case when s_key is null then null else dict_get (reifier_to_tt, s_key, null) end;
-      if (replacement is not null)
-        s_val := __uname (replacement);
-
-      -- Replace generated reifier object with triple-term IRI (for nested cases)
-      o_str := cast (o_val as varchar);
-      o_key := null;
-      if (o_str is not null)
-        {
-          if ("LEFT" (o_str, 9) = 'nodeID://')
-            o_key := concat ('bn:', subseq (o_str, 9));
-          else if ("LEFT" (o_str, 2) = '_:')
-            {
-              o_key := subseq (o_str, 2);
-              if ("LEFT" (o_key, 1) = 'v')
-                o_key := subseq (o_key, 1);
-              o_key := concat ('bn:', o_key);
-            }
-        }
-      if (o_key is not null)
-        {
-          replacement := dict_get (reifier_to_tt, o_key, null);
-          if (replacement is not null)
-            o_val := __uname (replacement);
-        }
-
-      if (length (triples[tctr]) > 3)
-        new_triples[new_count] := vector (s_val, p_val, o_val, triples[tctr][3]);
-      else
-        new_triples[new_count] := vector (s_val, p_val, o_val);
-      new_count := new_count + 1;
-
-      next_tt_triple: ;
-    }
-
-  -- Compact the array if triples were removed
-  if (new_count < tcount)
-    {
-      declare result any;
-      result := make_array (new_count, 'any');
-      for (tctr := 0; tctr < new_count; tctr := tctr + 1)
-        result[tctr] := new_triples[tctr];
-      triples := result;
-    }
-  else
-    triples := new_triples;
-}
-;
-
--- Canonicalize generated reifier bnodes inside INSERT batches so repeated
--- inserts of the same proposition reuse one stable reifier identity.
-create procedure DB.DBA.RDF_TRIPLES_CANONICALIZE_GENERATED_REIFIERS (inout triples any)
-{
-  declare tcount, tctr integer;
-  declare reifies_iri varchar;
-  declare bnode_to_reifier any;
-
-  tcount := length (triples);
-  if (0 = tcount) return;
-
-  reifies_iri := 'http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies';
-  bnode_to_reifier := dict_new (__min (tcount, 256));
-
-  -- Pass 1: collect generated blank reifier -> canonical reifier IRI mapping
-  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
-    {
-      declare s_str, s_key, p_str, o_str, reif_iri varchar;
-      if (isiri_id (triples[tctr][1]))
-        p_str := id_to_iri (triples[tctr][1]);
-      else
-        p_str := cast (triples[tctr][1] as varchar);
-      if (p_str <> reifies_iri)
-        goto next_reif_seed;
-      if (isiri_id (triples[tctr][0]))
-        s_str := id_to_iri (triples[tctr][0]);
-      else
-        s_str := cast (triples[tctr][0] as varchar);
-      s_key := null;
-      if (s_str is not null)
-        {
-          if ("LEFT" (s_str, 9) = 'nodeID://')
-            s_key := concat ('bn:', subseq (s_str, 9));
-          else if ("LEFT" (s_str, 2) = '_:')
-            {
-              s_key := subseq (s_str, 2);
-              if ("LEFT" (s_key, 1) = 'v')
-                s_key := subseq (s_key, 1);
-              s_key := concat ('bn:', s_key);
-            }
-        }
-      if (s_key is null)
-        goto next_reif_seed;
-      if (isiri_id (triples[tctr][2]))
-        o_str := id_to_iri (triples[tctr][2]);
-      else
-        o_str := cast (triples[tctr][2] as varchar);
-      if (o_str is null or "LEFT" (o_str, 20) <> 'urn:rdf-star:triple:')
-        goto next_reif_seed;
-      reif_iri := cast (DB.DBA.RDF_STAR_REIFIER_IRI (o_str) as varchar);
-      if (reif_iri is null)
-        goto next_reif_seed;
-      dict_put (bnode_to_reifier, s_key, reif_iri);
-next_reif_seed: ;
-    }
-
-  if (0 = dict_size (bnode_to_reifier))
-    return;
-
-  -- Pass 2: rewrite subjects/objects that still point to generated reifier bnodes
-  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
-    {
-      declare s_val, p_val, o_val any;
-      declare s_str, s_key, o_str, o_key, replacement varchar;
-      s_val := triples[tctr][0];
-      p_val := triples[tctr][1];
-      o_val := triples[tctr][2];
-
-      if (isiri_id (s_val))
-        s_str := id_to_iri (s_val);
-      else
-        s_str := cast (s_val as varchar);
-      s_key := null;
-      if (s_str is not null)
-        {
-          if ("LEFT" (s_str, 9) = 'nodeID://')
-            s_key := concat ('bn:', subseq (s_str, 9));
-          else if ("LEFT" (s_str, 2) = '_:')
-            {
-              s_key := subseq (s_str, 2);
-              if ("LEFT" (s_key, 1) = 'v')
-                s_key := subseq (s_key, 1);
-              s_key := concat ('bn:', s_key);
-            }
-        }
-      replacement := case when s_key is null then null else dict_get (bnode_to_reifier, s_key, null) end;
-      if (replacement is not null)
-        s_val := __uname (replacement);
-
-      if (isiri_id (o_val))
-        o_str := id_to_iri (o_val);
-      else
-        o_str := cast (o_val as varchar);
-      o_key := null;
-      if (o_str is not null)
-        {
-          if ("LEFT" (o_str, 9) = 'nodeID://')
-            o_key := concat ('bn:', subseq (o_str, 9));
-          else if ("LEFT" (o_str, 2) = '_:')
-            {
-              o_key := subseq (o_str, 2);
-              if ("LEFT" (o_key, 1) = 'v')
-                o_key := subseq (o_key, 1);
-              o_key := concat ('bn:', o_key);
-            }
-        }
-      if (o_key is not null)
-        {
-          replacement := dict_get (bnode_to_reifier, o_key, null);
-          if (replacement is not null)
-            o_val := __uname (replacement);
-        }
-
-      if (length (triples[tctr]) > 3)
-        triples[tctr] := vector (s_val, p_val, o_val, triples[tctr][3]);
-      else
-        triples[tctr] := vector (s_val, p_val, o_val);
-    }
-}
-;
-
 -- Write a single RDF value in Turtle/N-Triples syntax with triple-term support.
 -- Handles IRIs, bnodes, literals, and nested triple-term IRIs (recursive).
-create procedure DB.DBA.RDF_TTL_WRITE_SS_VALUE (inout ses any, in val any)
+-- A triple term is written as <<( S P O )>>.  RDF 1.2 has no triple term
+-- subjects: one in subject position (is_subj) is written as the reifying
+-- triple << S P O >>, the nearest form Turtle reads.
+create procedure DB.DBA.RDF_TTL_WRITE_SS_VALUE (inout ses any, in val any, in is_subj integer := 0)
 {
   declare val_str varchar;
   declare val_is_iri integer;
   if (val is null)
     { http ('""', ses); return; }
-  -- Preserve type information: UNAME tag means IRI regardless of string content
+  -- Preserve type information: a UNAME that is not a blank node is an IRI regardless of string content
   val_is_iri := equ (__tag (val), __tag of UNAME);
   val_str := cast (val as varchar);
   if (val_str is null)
     { http ('""', ses); return; }
-  -- Nested triple-term IRI: resolve and write << S P O >>
+  -- Triple-term IRI: resolve and write <<( S P O )>>
   if (length (val_str) > 20 and "LEFT" (val_str, 20) = 'urn:rdf-star:triple:')
     {
       declare ts, tp, to_ any;
@@ -4477,27 +4198,19 @@ create procedure DB.DBA.RDF_TTL_WRITE_SS_VALUE (inout ses any, in val any)
       to_ := DB.DBA.RDF_STAR_TT_GET_O (val_str, null);
       if (ts is not null and tp is not null and to_ is not null)
         {
-          http ('<< ', ses);
+          http (case when is_subj then '<< ' else '<<( ' end, ses);
           DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, ts);
           http (' ', ses);
           DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, tp);
           http (' ', ses);
           DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, to_);
-          http (' >>', ses);
+          http (case when is_subj then ' >>' else ' )>>' end, ses);
           return;
         }
       -- Fallback: write as plain IRI if components not resolvable
     }
-  -- IRI: check __tag first, then fall back to scheme pattern matching
-  if (val_is_iri or
-      val_str like 'http://%' or val_str like 'https://%' or val_str like 'urn:%' or
-      val_str like 'mailto:%' or val_str like 'ftp://%' or val_str like 'file://%' or
-      "LEFT" (val_str, 1) = '#')
-    {
-      http ('<', ses); http_escape (val_str, 12, ses, 1, 1); http ('>', ses);
-      return;
-    }
-  -- Bnode
+  -- Bnode, before the IRI test: a blank node component of a triple term is
+  -- a UNAME too (RDF_STAR_TT_GET_S/O), and must keep the label it has elsewhere
   if ("LEFT" (val_str, 9) = 'nodeID://')
     {
       http ('_:v', ses); http (subseq (val_str, 9), ses);
@@ -4506,6 +4219,15 @@ create procedure DB.DBA.RDF_TTL_WRITE_SS_VALUE (inout ses any, in val any)
   if ("LEFT" (val_str, 2) = '_:')
     {
       http (val_str, ses);
+      return;
+    }
+  -- IRI: check __tag first, then fall back to scheme pattern matching
+  if (val_is_iri or
+      val_str like 'http://%' or val_str like 'https://%' or val_str like 'urn:%' or
+      val_str like 'mailto:%' or val_str like 'ftp://%' or val_str like 'file://%' or
+      "LEFT" (val_str, 1) = '#')
+    {
+      http ('<', ses); http_escape (val_str, 12, ses, 1, 1); http ('>', ses);
       return;
     }
   -- Literal (plain string)
@@ -4543,28 +4265,19 @@ end_pred_sort: ;
 end_subj_sort: ;
   }
   DB.DBA.RDF_TRIPLES_BATCH_COMPLETE (triples);
-  DB.DBA.RDF_TRIPLES_FOLD_TRIPLE_TERMS (triples);
-  tcount := length (triples);
-  if (0 = tcount)
-    {
-      http ('# Empty TURTLE\n', ses);
-      return;
-    }
   for (tctr := 0; tctr < tcount; tctr := tctr + 1)
     {
       if (DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][0]) or DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][2]))
         {
-          -- Flush any pending C BIF triple state
-          if (isstring (env[2]) and length (env[2]) > 0)
+          -- Close the statement http_ttl_triple left open: env[1], the namespace
+          -- of its subject, is a string while one is open, and 0 resets it
+          if (not isinteger (env[1]))
             {
               http (' .\n', ses);
-              aset (env, 2, '');
-              aset (env, 3, '');
-              aset (env, 4, '');
-              aset (env, 5, 0);
+              env[1] := 0;
             }
           -- Write entire triple in SQL with triple-term syntax
-          DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0]);
+          DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0], 1);
           http ('\t', ses);
           DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][1]);
           http ('\t', ses);
@@ -4576,8 +4289,8 @@ end_subj_sort: ;
           http_ttl_triple (env, triples[tctr][0], triples[tctr][1], triples[tctr][2], ses);
         }
     }
-  -- Write final period only if C BIF wrote something
-  if (isstring (env[2]) and length (env[2]) > 0)
+  -- Write final period only if C BIF left a statement open
+  if (not isinteger (env[1]))
     http (' .', ses);
 }
 ;
@@ -4606,13 +4319,6 @@ end_subj_sort: ;
   rowvector_graph_sort (triples, 3, 1);
   -- dbg_obj_princ ('DB.DBA.RDF_TRIPLES_TO_TRIG after sort:'); for (tctr := 0; tctr < tcount; tctr := tctr + 1) -- dbg_obj_princ (triples[tctr]);
   DB.DBA.RDF_TRIPLES_BATCH_COMPLETE (triples);
-  DB.DBA.RDF_TRIPLES_FOLD_TRIPLE_TERMS (triples);
-  tcount := length (triples);
-  if (0 = tcount)
-    {
-      http ('# Empty TriG\n', ses);
-      return;
-    }
   for (tctr := 0; (tctr < tcount) and aref_or_default (triples, tctr, 3, null) is null; tctr := tctr + 1)
     {
       if (not DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][0]) and not DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][2]))
@@ -4631,12 +4337,12 @@ end_subj_sort: ;
         {
           if (DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][0]) or DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][2]))
             {
-              if (isstring (env[2]) and length (env[2]) > 0)
+              if (not isinteger (env[1]))
                 {
                   http (' .\n', ses);
-                  aset (env, 2, ''); aset (env, 3, ''); aset (env, 4, ''); aset (env, 5, 0);
+                  env[1] := 0;
                 }
-              DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0]);
+              DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0], 1);
               http ('\t', ses);
               DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][1]);
               http ('\t', ses);
@@ -4646,7 +4352,7 @@ end_subj_sort: ;
           else
             http_ttl_triple (env, triples[tctr][0], triples[tctr][1], triples[tctr][2], ses);
         }
-      if (isstring (env[2]) and length (env[2]) > 0)
+      if (not isinteger (env[1]))
         http (' .\n}\n', ses);
       else
         http ('}\n', ses);
@@ -4662,13 +4368,12 @@ end_subj_sort: ;
             {
               if (prev_g_iri <> '')
                 {
-                  if (isstring (env[2]) and length (env[2]) > 0)
+                  if (not isinteger (env[1]))
                     http (' .\n}\n', ses);
                   else
                     http ('}\n', ses);
                 }
               env[1] := 0;
-              aset (env, 2, ''); aset (env, 3, ''); aset (env, 4, ''); aset (env, 5, 0);
               http ('<', ses);
               http_escape (g_iri, 12, ses, 1, 1);
               http ('> = {\n', ses);
@@ -4676,12 +4381,12 @@ end_subj_sort: ;
             }
           if (DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][0]) or DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][2]))
             {
-              if (isstring (env[2]) and length (env[2]) > 0)
+              if (not isinteger (env[1]))
                 {
                   http (' .\n', ses);
-                  aset (env, 2, ''); aset (env, 3, ''); aset (env, 4, ''); aset (env, 5, 0);
+                  env[1] := 0;
                 }
-              DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0]);
+              DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0], 1);
               http ('\t', ses);
               DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][1]);
               http ('\t', ses);
@@ -4694,7 +4399,7 @@ end_subj_sort: ;
     }
   if (prev_g_iri <> '')
     {
-      if (isstring (env[2]) and length (env[2]) > 0)
+      if (not isinteger (env[1]))
         http (' .\n}\n', ses);
       else
         http ('}\n', ses);
@@ -4715,18 +4420,11 @@ create procedure DB.DBA.RDF_TRIPLES_TO_NT (inout triples any, inout ses any)
     }
   env := vector (0, 0, 0);
   DB.DBA.RDF_TRIPLES_BATCH_COMPLETE (triples);
-  DB.DBA.RDF_TRIPLES_FOLD_TRIPLE_TERMS (triples);
-  tcount := length (triples);
-  if (0 = tcount)
-    {
-      http ('# Empty NT\n', ses);
-      return;
-    }
   for (tctr := 0; tctr < tcount; tctr := tctr + 1)
     {
       if (DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][0]) or DB.DBA.RDF_IS_TRIPLE_TERM_IRI (triples[tctr][2]))
         {
-          DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0]);
+          DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][0], 1);
           http (' ', ses);
           DB.DBA.RDF_TTL_WRITE_SS_VALUE (ses, triples[tctr][1]);
           http (' ', ses);
@@ -5407,7 +5105,7 @@ create procedure DB.DBA.RDF_TRIPLES_TO_TSV (inout triples any, inout ses any)
       http ('\t', ses);
       http_nt_object(triples[tctr][1], ses);
       http ('\t', ses);
-      http_nt_object(triples[tctr][2], ses, 1);
+      http_rdf_object(triples[tctr][2], ses, 21, 1);
       http ('\n', ses);
     }
 }
@@ -7054,7 +6752,10 @@ create procedure DB.DBA.RDF_FORMAT_RESULT_SET_AS_RDF_XML_ACC (inout _env any, in
 	  dt := DB.DBA.RDF_DATATYPE_IRI_OF_LONG (_val, null);
 	  if (lang is not null)
 	    {
-	      if (dt is not null)
+	      -- With rdf:datatype, RDF/XML makes a typed literal and drops the
+	      -- language: rdf:langString and rdf:dirLangString go unsaid.
+	      if (dt is not null and dt <> 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+	          and dt <> 'http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString')
                 http (sprintf (' xml:lang="%V" rdf:datatype="%V">',
 		    cast (lang as varchar), cast (dt as varchar)), _env);
 	      else
@@ -7433,8 +7134,12 @@ create procedure DB.DBA.RDF_FORMAT_RESULT_SET_AS_TSV_ACC (inout _env any, inout 
       val := colvalues[col_ctr];
       if (col_ctr > 0)
         http('\t', _env);
+      -- As in DB.DBA.SPARQL_RESULTS_TSV_WRITE_ROW
       if (val is not null)
-        http_nt_object(val, _env, 1);
+        {
+          if (2 = http_rdf_object (val, _env, 21, 257))
+            DB.DBA.SPARQL_RESULTS_TSV_WRITE_TT_LEX_TERM (_env, val);
+        }
     }
   http('\n', _env);
 }
@@ -7624,6 +7329,24 @@ create procedure DB.DBA.RDF_TRIPLES_TO_NICE_TTL_IMPL (inout triples any, in env_
 -- Start the actual serialization
   env := DB.DBA.RDF_TRIPLES_TO_TTL_ENV (tcount, env_flags, 0, ses);
   tcount := length (triples);
+  -- The nice layout has no triple term syntax: triples that hold a triple term
+  -- go to the plain Turtle writer, HTML-escaped on a page (TTL_ENV_HTML_OUTPUT)
+  for (tctr := 0; tctr < tcount; tctr := tctr + 1)
+    {
+      if (rdf_istriple_impl (triples[tctr][0]) or rdf_istriple_impl (triples[tctr][2]))
+        {
+          if (bit_and (env_flags, 256))
+            {
+              declare plain any;
+              plain := string_output ();
+              DB.DBA.RDF_TRIPLES_TO_TTL (triples, plain);
+              http_value (string_output_string (plain), 0, ses);
+            }
+          else
+            DB.DBA.RDF_TRIPLES_TO_TTL (triples, ses);
+          return;
+        }
+    }
   prefixes_are_printed := 0;
   for (tctr := 0; tctr < tcount; tctr := tctr + 1)
     prefixes_are_printed := prefixes_are_printed + http_ttl_prefixes (env, triples[tctr][0], triples[tctr][1], triples[tctr][2], ses);
@@ -8410,7 +8133,6 @@ create procedure DB.DBA.RDF_INSERT_TRIPLES (in graph_iid any, inout triples any,
 {
   declare ctr, old_log_mode integer;
   declare ro_id_dict any;
-  DB.DBA.RDF_TRIPLES_CANONICALIZE_GENERATED_REIFIERS (triples);
   if (0 = sys_stat ('cl_run_local_only'))
     return RDF_INSERT_TRIPLES_CL (graph_iid, triples, log_mode);
   if (not isiri_id (graph_iid))
@@ -8628,6 +8350,60 @@ create procedure DB.DBA.SPARQL_INS_OR_DEL_OR_MODIFY_CTOR_INIT (inout _env any)
 }
 ;
 
+-- RDF 1.2: the IRI_ID of a triple term of a constructor template that has a
+-- blank node inside (field opcode 4).  tt_ops holds an opcode and an argument
+-- for each of the three components, as a template field does; blank nodes come
+-- from blank_ids, the blank nodes made for the current solution, so the term
+-- names the same node as the rest of the template.  A value that is not an IRI
+-- is passed as an SQL value, as RDF_STAR_TT_IRI () gets it from a template with
+-- no blank node inside, so both mint the same IRI for the same term.
+create function DB.DBA.SPARQL_CTOR_TRIPLE_TERM (in tt_ops any, in vars any, inout blank_ids any) returns any
+{
+  declare comps any;
+  declare ctr integer;
+  declare tt_iri any;
+  comps := vector (null, null, null);
+  for (ctr := 0; ctr < 3; ctr := ctr + 1)
+    {
+      declare op integer;
+      declare arg, val any;
+      op := tt_ops[ctr * 2];
+      arg := tt_ops[ctr * 2 + 1];
+      if (1 = op or 3 = op)
+        {
+          if (1 = op)
+            val := vars[arg];
+          else
+            val := arg;
+          if (val is null)
+            return null;
+          if (not isiri_id (val) and not ((isstring (val) and (1 = __box_flags (val))) or (__tag of UNAME = __tag (val))))
+            val := __rdf_sqlval_of_obj (val);
+        }
+      else if (2 = op)
+        {
+          if (isinteger (blank_ids))
+            blank_ids := vector (iri_id_from_num (sequence_next ('RDF_URL_IID_BLANK')));
+          while (arg >= length (blank_ids))
+            blank_ids := vector_concat (blank_ids, vector (iri_id_from_num (sequence_next ('RDF_URL_IID_BLANK'))));
+          val := blank_ids[arg];
+        }
+      else if (4 = op)
+        {
+          val := DB.DBA.SPARQL_CTOR_TRIPLE_TERM (arg, vars, blank_ids);
+          if (val is null)
+            return null;
+        }
+      else signal ('RDFXX', 'Bad opcode of a triple term in a SPARQL constructor');
+      comps[ctr] := val;
+    }
+  tt_iri := rdf_triple_term_iri_impl (comps[0], comps[1], comps[2]);
+  if (tt_iri is null)
+    return null;
+  return iri_to_id (tt_iri);
+}
+;
+
 create procedure DB.DBA.SPARQL_INS_OR_DEL_CTOR_IMPL (inout _env any, in graph_iri any, in opcodes any, in vars any, in log_mode integer, in ctor_op integer)
 {
   declare triple_ctr, quads_found integer;
@@ -8719,6 +8495,15 @@ create procedure DB.DBA.SPARQL_INS_OR_DEL_CTOR_IMPL (inout _env any, in graph_ir
                     case (fld_ctr) when 1 then 'predicate' else 'subject' end ) );
               else if (__tag of vector = __tag (arg))
                 arg := DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL_STRINGS (arg[0], arg[1], arg[2]);
+              triple_vec[fld_ctr] := arg;
+            }
+          else if (4 = op)
+            {
+              arg := DB.DBA.SPARQL_CTOR_TRIPLE_TERM (arg, vars, blank_ids);
+              if (arg is null)
+                goto end_of_adding_triple;
+              if (fld_ctr in (1,3))
+                signal ('RDF01', 'Bad triple for INSERT: triple term can not be used as predicate or graph');
               triple_vec[fld_ctr] := arg;
             }
           else signal ('RDFXX', 'Bad opcode in DB.DBA.SPARQL_INSERT_CTOR()');
@@ -8857,6 +8642,7 @@ create function DB.DBA.SPARQL_INSERT_DICT_CONTENT (in graph_iri any, in triples_
     {
       triples := dict_destructive_list_rnd_keys (triples_dict, 80000);
       DB.DBA.RDF_INSERT_TRIPLES (graph_iri, triples, log_mode);
+      DB.DBA.VEC_INDEX_ENQUEUE_RDF_BATCH (graph_iri, triples, 0);
       ins_count := ins_count + length (triples);
     }
   if (isiri_id (graph_iri))
@@ -8890,6 +8676,7 @@ create function DB.DBA.SPARQL_DELETE_DICT_CONTENT (in graph_iri any, in triples_
     {
       triples := dict_destructive_list_rnd_keys (triples_dict, 2000000);
       DB.DBA.RDF_DELETE_TRIPLES_AGG (graph_iri, triples, log_mode);
+      DB.DBA.VEC_INDEX_ENQUEUE_RDF_BATCH (graph_iri, triples, 0);
       del_count := del_count + length (triples);
     }
   if (isiri_id (graph_iri))
@@ -9591,6 +9378,7 @@ create function DB.DBA.SPARQL_INSERT_QUAD_DICT_CONTENT (in dflt_graph_iri any, i
           g := aref_or_default (g_group, 0, 3, dflt_graph_iri);
           __rgs_assert_cbk (g, uid, 2, 'SPARQL 1.1 INSERT');
           DB.DBA.RDF_INSERT_TRIPLES (g, g_group, log_mode);
+          DB.DBA.VEC_INDEX_ENQUEUE_RDF_BATCH (g, g_group, 1);
           g_ins_count := length (g_group);
           ins_count := ins_count + g_ins_count;
           ins_grp_count := ins_grp_count + 1;
@@ -9646,6 +9434,7 @@ create function DB.DBA.SPARQL_DELETE_QUAD_DICT_CONTENT (in dflt_graph_iri any, i
       declare all_sv, all_pv, all_ov, all_gv, repl_sv, repl_pv, repl_ov, repl_gv any;
       -- dbg_obj_princ ('__rgs_prepare_del_or_ins (', quads, uid, dflt_graph_iri, ') formed the following:');
       __rgs_prepare_del_or_ins (quads, uid, dflt_graph_iri, all_sv, all_pv, all_ov, all_gv, repl_sv, repl_pv, repl_ov, repl_gv);
+      DB.DBA.VEC_INDEX_ENQUEUE_RDF_BATCH (dflt_graph_iri, quads, 1);
       for vectored (in a_s any array := all_sv, in a_p any array := all_pv, in a_o any array := all_ov, in a_g any array := all_gv)
         {
           if (not isinteger (a_g))
@@ -10111,6 +9900,15 @@ create procedure DB.DBA.SPARQL_CONSTRUCT_ACC (inout _env any, in opcodes any, in
                     case (fld_ctr) when 1 then 'predicate' else 'subject' end ) );
               else if (__tag of vector = __tag (arg))
                 arg := DB.DBA.RDF_MAKE_LONG_OF_TYPEDSQLVAL_STRINGS (arg[0], arg[1], arg[2]);
+              triple_vec[fld_ctr] := arg;
+            }
+          else if (4 = op)
+            {
+              arg := DB.DBA.SPARQL_CTOR_TRIPLE_TERM (arg, vars, blank_ids);
+              if (arg is null)
+                goto end_of_adding_triple;
+              if (fld_ctr in (1,3))
+                signal ('RDF01', 'Bad triple for CONSTRUCT: triple term can not be used as predicate or graph');
               triple_vec[fld_ctr] := arg;
             }
           else signal ('RDFXX', 'Bad opcode in DB.DBA.SPARQL_CONSTRUCT()');
@@ -15313,7 +15111,7 @@ create procedure DB.DBA.SPARQL_RELOAD_QM_GRAPH ()
 {
   declare ver varchar;
   declare inx int;
-  ver := '2022-02-17 0001v7';
+  ver := '2026-09-13 0001v7';
   if (USER <> 'dba')
     signal ('RDFXX', 'Only DBA can reload quad map metadata');
   if (not (sparql define input:storage "" ask where {
@@ -15476,7 +15274,6 @@ create procedure DB.DBA.RDF_CREATE_SPARQL_ROLES ()
     'grant execute on DB.DBA.RDF_STAR_REIFIER_IRI to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_STAR_TT_CHECK to SPARQL_SELECT',
-    'grant execute on DB.DBA.RDF_TRIPLES_FOLD_TRIPLE_TERMS to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_TTL_WRITE_SS_VALUE to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_IS_TRIPLE_TERM_IRI to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_QUAD_URI to SPARQL_UPDATE',
@@ -15675,7 +15472,43 @@ create procedure DB.DBA.RDF_CREATE_SPARQL_ROLES ()
     'grant execute on DB.DBA.RDF_STAR_TT_VALUE_EQ to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_STAR_TT_IRI to SPARQL_SELECT',
     'grant execute on DB.DBA.RDF_STAR_REIFIER_IRI to SPARQL_SELECT',
-    'grant execute on DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI to SPARQL_SELECT' );
+    'grant execute on DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI to SPARQL_SELECT',
+    -- Vector index (bif:vector_search) ACL helpers.  These must be granted here,
+    -- after the SPARQL_SELECT role is created, NOT in sparql_vec_index.sql: that
+    -- file loads before this role exists, so its bare grants failed at boot
+    -- (SR137 Bad user name) and non-DBA bif:vector_search then hit SR186 (no
+    -- permission to execute VEC_INDEX_SEARCH_ROWS).
+    -- Embedding a query needs the model row behind the index, and the lookup
+    -- (vvec.c, vvec_embed_text_for_index) runs a plain
+    --   select model_name, model_type, handle from DB.DBA.ONNX_MODELS
+    --      where model_id = ?
+    -- on the CALLER's client, so without this a non-DBA bif:vector_search
+    -- failed with SQ033 naming model_id -- on the single-index path too, which
+    -- is to say non-DBA SPARQL vector search did not work at all.  Column-level
+    -- on purpose: these four are what that lookup reads, and they say nothing
+    -- about provider endpoints, API-key names or model file paths.
+    'grant select (model_id, model_name, model_type, handle) on DB.DBA.ONNX_MODELS to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_GRAPH_READABLE to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_INFER_SEARCH_INDEX to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_VALIDATE_SEARCH_OPTIONS to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_HIT_READABLE to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_HITS to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_EXPAND_SEARCH_INDEXES to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_HIT_BETTER to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_ROWS_MULTI to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_ROWS to SPARQL_SELECT',
+    -- The quad maps of the <urn:vvec:indexes> RDF view read these two views,
+    -- and every query over a variable graph reaches those maps, so a SPARQL
+    -- reader without SELECT on them had every such query fail with SQ033.
+    -- They show each reader only what its own grants on the label and comment
+    -- columns of DB.DBA.SPARQL_VEC_INDEX allow (sparql_vec_index.sql).
+    'grant select on DB.DBA.SPARQL_VEC_INDEX_LABELS to SPARQL_SELECT',
+    'grant select on DB.DBA.SPARQL_VEC_INDEX_COMMENTS to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_GRAPH_SET to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_GRAPH_HITS to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_LIST to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_MERGE to SPARQL_SELECT',
+    'grant execute on DB.DBA.VEC_INDEX_SEARCH_GRAPH_ROWS to SPARQL_SELECT' );
 
   foreach (varchar cmd in cmds) do
     {
@@ -16508,6 +16341,7 @@ create procedure rdf_geo_fill (in threads int := null, in batch int := 100000)
 -- SQL wrapper: compute triple-term IRI via C helper.
 create function DB.DBA.RDF_STAR_TT_IRI (in s_val any, in p_val any, in o_val any) returns varchar
 {
+  if (s_val is null or p_val is null or o_val is null) return null;
   return cast (rdf_triple_term_iri_impl (s_val, p_val, o_val) as varchar);
 }
 ;
@@ -16518,7 +16352,9 @@ create function DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (in v any) returns varchar
   if (isiri_id (v))
     return id_to_iri (v);
   s := cast (v as varchar);
-  if (s is null) return null;
+  if (s is null or s = '') return null;
+  if (left (s, 3) = 'id:')
+    return id_to_iri (iri_id_from_num (cast (subseq (s, 3) as bigint)));
   if (left (s, 3) = '#ib')
     return concat ('nodeID://', subseq (s, 2));
   return s;
@@ -16527,16 +16363,23 @@ create function DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (in v any) returns varchar
 
 create function DB.DBA.RDF_STAR_REIFIER_IRI (in node_iri any) returns any
 {
-  declare node_str, tt_iri varchar;
+  declare node_str, tt_iri, uname varchar;
   node_str := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri);
   if (node_str is null) return null;
   if (left (node_str, 21) = 'urn:rdf-star:reifier:')
     return __uname (node_str);
   if (left (node_str, 20) = 'urn:rdf-star:triple:')
     return __uname (concat ('urn:rdf-star:reifier:', subseq (node_str, 20)));
+  -- This runs with the owner's rights, so count only rdf:reifies quads in
+  -- graphs the session user may read -- the check the SPARQL compiler makes
+  -- for the caller's own quad patterns.  The IRIs are looked up without being
+  -- created, so a lookup does not add to the IRI dictionary.  The same lookup
+  -- is in RDF_STAR_REIFIER_TO_TRIPLE_IRI and RDF_STAR_TT_CHECK, written out
+  -- in each: a shared function cost a call per row.
+  uname := user;
   tt_iri := null;
-  for (SELECT "o" FROM DB.DBA.RDF_QUAD WHERE "s" = iri_to_id (node_str) AND "p" = iri_to_id ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies')) do
-    { tt_iri := id_to_iri ("o"); }
+  for (SELECT "O" FROM DB.DBA.RDF_QUAD WHERE "S" = iri_to_id_nosignal (node_str, 0) AND "P" = iri_to_id_nosignal ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies', 0) AND __rgs_ack_cbk ("G", uname, 1)) do
+    { tt_iri := id_to_iri ("O"); }
   if (tt_iri is null) return null;
   if (left (tt_iri, 20) <> 'urn:rdf-star:triple:') return null;
   return __uname (concat ('urn:rdf-star:reifier:', subseq (tt_iri, 20)));
@@ -16545,19 +16388,37 @@ create function DB.DBA.RDF_STAR_REIFIER_IRI (in node_iri any) returns any
 
 create function DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI (in node_iri any) returns any
 {
-  declare node_str, tt_iri varchar;
+  declare node_str, tt_iri, uname varchar;
   node_str := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri);
   if (node_str is null) return null;
   if (left (node_str, 20) = 'urn:rdf-star:triple:')
     return __uname (node_str);
   if (left (node_str, 21) = 'urn:rdf-star:reifier:')
     return __uname (concat ('urn:rdf-star:triple:', subseq (node_str, 21)));
+  -- Graph-level security, no IRI creation: see RDF_STAR_REIFIER_IRI.
+  uname := user;
   tt_iri := null;
-  for (SELECT "o" FROM DB.DBA.RDF_QUAD WHERE "s" = iri_to_id (node_str) AND "p" = iri_to_id ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies')) do
-    { tt_iri := id_to_iri ("o"); }
+  for (SELECT "O" FROM DB.DBA.RDF_QUAD WHERE "S" = iri_to_id_nosignal (node_str, 0) AND "P" = iri_to_id_nosignal ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies', 0) AND __rgs_ack_cbk ("G", uname, 1)) do
+    { tt_iri := id_to_iri ("O"); }
   if (tt_iri is null) return null;
   if (left (tt_iri, 20) <> 'urn:rdf-star:triple:') return null;
   return __uname (tt_iri);
+}
+;
+
+-- Is the number num, the decoded object of a stored triple term, the value of
+-- lex, a pattern's constant as the compiler passes it: its lexical form
+-- ("1.5e0", "2.50", "42")?  Compared in num's own type.
+create function DB.DBA.RDF_STAR_TT_NUMBER_EQ (in num any, in lex any) returns integer
+{
+  declare exit handler for sqlstate '*' { return 0; };
+  if (isnumeric (lex))
+    return case when num = lex then 1 else 0 end;
+  if (not isstring (lex))
+    return 0;
+  if (__tag (num) in (__tag of double precision, __tag of real))
+    return case when num = cast (lex as double precision) then 1 else 0 end;
+  return case when num = cast (lex as decimal) then 1 else 0 end;
 }
 ;
 
@@ -16565,7 +16426,7 @@ create function DB.DBA.RDF_STAR_TT_CHECK (in node_iri any, in s_val any, in p_va
 {
   declare tt_iri varchar;
   declare got_s, got_p, got_o varchar;
-  declare node_str varchar;
+  declare node_str, uname varchar;
   if (isinteger (s_val) and s_val = 0) s_val := null;
   if (isinteger (p_val) and p_val = 0) p_val := null;
   if (isinteger (o_val) and o_val = 0) o_val := null;
@@ -16575,9 +16436,11 @@ create function DB.DBA.RDF_STAR_TT_CHECK (in node_iri any, in s_val any, in p_va
     tt_iri := node_str;
   else
     {
+      -- Graph-level security, no IRI creation: see RDF_STAR_REIFIER_IRI.
+      uname := user;
       tt_iri := null;
-      for (SELECT "o" FROM DB.DBA.RDF_QUAD WHERE "s" = iri_to_id (node_str) AND "p" = iri_to_id ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies')) do
-        { tt_iri := id_to_iri ("o"); }
+      for (SELECT "O" FROM DB.DBA.RDF_QUAD WHERE "S" = iri_to_id_nosignal (node_str, 0) AND "P" = iri_to_id_nosignal ('http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies', 0) AND __rgs_ack_cbk ("G", uname, 1)) do
+        { tt_iri := id_to_iri ("O"); }
     }
   if (tt_iri is null) return 0;
   if (left (tt_iri, 20) <> 'urn:rdf-star:triple:') return 0;
@@ -16590,8 +16453,21 @@ create function DB.DBA.RDF_STAR_TT_CHECK (in node_iri any, in s_val any, in p_va
     { got_p := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (rdf_triple_predicate_impl (tt_iri));
       if (got_p is null or DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (p_val) <> got_p) return 0; }
   if (o_val is not null)
-    { got_o := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (rdf_triple_object_impl (tt_iri));
-      if (got_o is null or DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (o_val) <> got_o) return 0; }
+    {
+      declare raw_o any;
+      raw_o := rdf_triple_object_impl (tt_iri);
+      /* A number is encoded with its type and decoded as that number; its text
+         ("1.5" for 1.5e0) is not the pattern's, so compare it by value. */
+      if (isnumeric (raw_o))
+        {
+          if (0 = DB.DBA.RDF_STAR_TT_NUMBER_EQ (raw_o, o_val)) return 0;
+        }
+      else
+        {
+          got_o := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (raw_o);
+          if (got_o is null or DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (o_val) <> got_o) return 0;
+        }
+    }
   return 1;
 }
 ;
@@ -16622,13 +16498,29 @@ create function DB.DBA.RDF_STAR_TT_MATCH (in node_iri any, in p_val any) returns
 }
 ;
 
+-- Accessors take a stored triple term's IRI or a TRIPLE () vector, both read by rdf_triple_*_impl
+create function DB.DBA.RDF_STAR_TT_OF (in node_iri any) returns any
+{
+  if (__tag (node_iri) = __tag of vector)
+    {
+      if (length (node_iri) <> 3)
+        return null;
+      return node_iri;
+    }
+  return DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI (DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri));
+}
+;
+
 create function DB.DBA.RDF_STAR_TT_GET_S (in node_iri any, in p_val any) returns any
 {
-  declare tt_iri, result, node_str varchar;
-  node_str := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri);
-  tt_iri := DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI (node_str);
-  if (tt_iri is null) return null;
-  result := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (rdf_triple_subject_impl (tt_iri));
+  declare result varchar;
+  declare tt, comp any;
+  tt := DB.DBA.RDF_STAR_TT_OF (node_iri);
+  if (tt is null) return null;
+  comp := rdf_triple_subject_impl (tt);
+  if (__tag (comp) = __tag of vector)
+    return comp;
+  result := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (comp);
   if (result is not null)
     return __uname (result);
   return result;
@@ -16637,11 +16529,11 @@ create function DB.DBA.RDF_STAR_TT_GET_S (in node_iri any, in p_val any) returns
 
 create function DB.DBA.RDF_STAR_TT_GET_P (in node_iri any, in s_val any, in o_val any) returns any
 {
-  declare tt_iri, result, node_str varchar;
-  node_str := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri);
-  tt_iri := DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI (node_str);
-  if (tt_iri is null) return null;
-  result := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (rdf_triple_predicate_impl (tt_iri));
+  declare result varchar;
+  declare tt any;
+  tt := DB.DBA.RDF_STAR_TT_OF (node_iri);
+  if (tt is null) return null;
+  result := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (rdf_triple_predicate_impl (tt));
   if (result is not null)
     return __uname (result);
   return result;
@@ -16650,12 +16542,17 @@ create function DB.DBA.RDF_STAR_TT_GET_P (in node_iri any, in s_val any, in o_va
 
 create function DB.DBA.RDF_STAR_TT_GET_O (in node_iri any, in p_val any) returns any
 {
-  declare tt_iri, result, node_str varchar;
-  declare raw_obj any;
-  node_str := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (node_iri);
-  tt_iri := DB.DBA.RDF_STAR_REIFIER_TO_TRIPLE_IRI (node_str);
-  if (tt_iri is null) return null;
-  raw_obj := rdf_triple_object_impl (tt_iri);
+  declare result varchar;
+  declare tt, raw_obj any;
+  tt := DB.DBA.RDF_STAR_TT_OF (node_iri);
+  if (tt is null) return null;
+  raw_obj := rdf_triple_object_impl (tt);
+  if (__tag (raw_obj) = __tag of vector)
+    return raw_obj;
+  /* A number is encoded with its type (i:, n:, f:, d:) and decoded as that
+     number: keep it, so ?o binds to 42, not "42", and mints the same term. */
+  if (isnumeric (raw_obj))
+    return raw_obj;
   result := DB.DBA.RDF_STAR_TT_CANON_NODE_TEXT (raw_obj);
   if (result is null) return null;
   /* If the C layer returned UNAME, the value is definitely an IRI */

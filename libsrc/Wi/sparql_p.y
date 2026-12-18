@@ -39,7 +39,7 @@ Whitespaces in all other places, including two whitespaces after "::=" in BNF co
 %pure-parser
 %parse-param {sparp_t * sparp_arg}
 %lex-param {sparp_t * sparp_arg}
-%expect 21
+%expect 19
 
 %{
 #include "libutil.h"
@@ -103,12 +103,12 @@ spart_safe_strval (SPART *node, char *buf, size_t bufsz)
               { snprintf (buf, bufsz, "%s^^%s", v, (const char *)dt); return buf; }
             return v;
           }
-        /* Preserve lexical form when parser provides one (e.g., true/false). */
-        if (orig && (DV_STRING == DV_TYPE_OF (orig) || DV_UNAME == DV_TYPE_OF (orig)) && orig[0])
-          return orig;
         /* Boolean literals are internally numeric in some parse paths; keep RDF lexical form. */
         if ((dt == uname_xmlschema_ns_uri_hash_boolean) && (DV_LONG_INT == dtp))
           return unbox (val) ? "true" : "false";
+        /* A number is encoded with its type, as rdf_star_tt_val_to_cstr () encodes
+           it for the Turtle loader and at run time, so all three mint one IRI for
+           one term; its original lexical form ("2.50", "1.5e0") would mint another. */
         if (DV_LONG_INT == dtp)
           { snprintf (buf, bufsz, "i:%ld", (long) unbox (val)); return buf; }
         if (DV_NUMERIC == dtp)
@@ -138,6 +138,9 @@ spart_safe_strval (SPART *node, char *buf, size_t bufsz)
             snprintf (buf, bufsz, "d:%s", dbuf);
             return buf;
           }
+        /* Preserve lexical form when parser provides one. */
+        if (orig && (DV_STRING == DV_TYPE_OF (orig) || DV_UNAME == DV_TYPE_OF (orig)) && orig[0])
+          return orig;
         if (DV_IRI_ID == dtp || DV_IRI_ID_8 == dtp)
           { snprintf (buf, bufsz, "id:%llu", (unsigned long long) unbox_iri_id (val)); return buf; }
         if (DV_DATETIME == dtp || DV_DATE == dtp || DV_TIME == dtp)
@@ -191,6 +194,9 @@ static SPART *
 spart_make_triple_term_qname (sparp_t *sparp, SPART *s_node, SPART *p_node, SPART *o_node, SPART *reifier_node)
 {
   char sb[200], pb[200], ob[200];
+  /* a constant triple term becomes a plain IRI here, still note it for ORDER BY */
+  if (NULL != sparp)
+    sparp->sparp_query_uses_triple_terms++;
   const char *s = spart_hash_input_strval (sparp, s_node, sb, sizeof(sb));
   const char *p = spart_hash_input_strval (sparp, p_node, pb, sizeof(pb));
   const char *o = spart_hash_input_strval (sparp, o_node, ob, sizeof(ob));
@@ -256,7 +262,9 @@ spar_is_bare_triple_term_node (sparp_t *sparp, SPART *tt)
   return 0;
 }
 
-static int
+/* Not static: the constructor composer (sparul2sql.c) uses it to find triple
+   terms that can only be minted at run time (declared in sparql2sql.h). */
+int
 spar_triple_term_has_blank_node_component (SPART *node)
 {
   if (NULL == node)
@@ -280,6 +288,13 @@ spar_validate_tt_predicate_not_blank (sparp_t *sparp, SPART *pred)
 {
   if ((NULL != pred) && (SPAR_BLANK_NODE_LABEL == SPART_TYPE (pred)))
     sparyyerror (sparp, "Blank node can not be used as predicate in a triple term");
+}
+
+static void
+spar_validate_tt_subject_not_literal (sparp_t *sparp, SPART *subj)
+{
+  if ((NULL != subj) && (SPAR_LIT == SPART_TYPE (subj)))
+    sparyyerror (sparp, "Literal can not be used as subject in a triple term");
 }
 
 static int
@@ -365,11 +380,40 @@ spar_tt_component_strval (sparp_t *sparp, SPART *node, char *buf, size_t bufsz)
 }
 
 static void
+spar_tt_collect_current_varnames (sparp_t *sparp, dk_set_t *varnames)
+{
+  sparp_env_t *env = sparp->sparp_env;
+  dk_set_t acc_membs = (NULL != env->spare_acc_triples) ? (dk_set_t)(env->spare_acc_triples->data) : NULL;
+  dk_set_t acc_filts = (NULL != env->spare_acc_local_filters) ? (dk_set_t)(env->spare_acc_local_filters->data) : NULL;
+  dk_set_t acc_mov_filts = (NULL != env->spare_acc_movable_filters) ? (dk_set_t)(env->spare_acc_movable_filters->data) : NULL;
+  DO_SET (SPART *, memb, &acc_membs)
+    sparp_distinct_varnames_of_tree (sparp, memb, varnames);
+  END_DO_SET();
+  DO_SET (SPART *, filt, &acc_filts)
+    sparp_distinct_varnames_of_tree (sparp, filt, varnames);
+  END_DO_SET();
+  DO_SET (SPART *, filt, &acc_mov_filts)
+    sparp_distinct_varnames_of_tree (sparp, filt, varnames);
+  END_DO_SET();
+}
+
+static void
 spar_tt_push_alias (sparp_t *sparp, SPART *var_or_blank, SPART *fc, dk_set_t *bind_revlist)
 {
   SPART *alias;
+  dk_set_t known_varnames = NULL;
   if ((NULL == var_or_blank) || !SPAR_IS_BLANK_OR_VAR (var_or_blank))
     return;
+  spar_tt_collect_current_varnames (sparp, &known_varnames);
+  if (0 <= dk_set_position_of_string (known_varnames, var_or_blank->_.var.vname))
+    {
+      spar_gp_add_filter (sparp,
+        spartlist (sparp, 3, BOP_EQ,
+          fc,
+          (SPART *) t_box_copy_tree ((caddr_t) var_or_blank)),
+        0);
+      return;
+    }
   /* TT_GET_* returns RDF terms; keep them in RDF value mode to avoid
      down-casting URI bindings to plain strings in SELECT output. */
   alias = spartlist (sparp, 6, SPAR_ALIAS, fc, var_or_blank->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
@@ -390,6 +434,13 @@ spar_tt_decompose_node (sparp_t *sparp, SPART *node_expr, SPART *tt_pat, dk_set_
   SPART *s_chk, *p_chk, *o_chk;
   if ((NULL == node_expr) || (NULL == tt_pat) || (SPAR_TRIPLE_TERM != SPART_TYPE (tt_pat)))
     return;
+  if ((SPAR_BLANK_NODE_LABEL == SPART_TYPE (node_expr)) && (1 == node_expr->_.bnode.bracketed))
+    {
+      /* A generated blank node standing for a matched triple term: remember the
+         pattern for a template made from this WHERE (DELETE WHERE, CONSTRUCT WHERE). */
+      t_set_push (&(sparp->sparp_tt_helper_patterns), tt_pat);
+      t_set_push (&(sparp->sparp_tt_helper_patterns), node_expr->_.var.vname);
+    }
   if (SPAR_IS_BLANK_OR_VAR (node_expr) && (NULL != spar_find_bound_tt_var (sparp, node_expr->_.var.vname)))
     tt_is_bound_bare = 1;
   tt_check_fname = (spar_is_bare_triple_term_node (sparp, tt_pat) || tt_is_bound_bare) ?
@@ -625,6 +676,7 @@ spar_gp_finalize_mixed_binds (sparp_t *sparp, dk_set_t bind_revlist)
   DO_SET (SPART *, memb, &acc_membs)
     {
       sparp_distinct_varnames_of_tree (sparp, memb, &known_varnames);
+      sparp_values_varnames_of_gp (memb, &known_varnames);
     }
   END_DO_SET();
   DO_SET (SPART *, filt, &acc_filts)
@@ -658,7 +710,9 @@ spar_gp_finalize_mixed_binds (sparp_t *sparp, dk_set_t bind_revlist)
         spar_note_gp_tt_macro_bind (sparp, bind);
       else
         {
-          if ((NULL != tt_pat) && (NULL != bind) && (SPAR_ALIAS == SPART_TYPE (bind)))
+          /* a TRIPLE () call stays a call: as a triple term pattern its literal object would lose datatype and language */
+          if ((NULL != tt_pat) && (NULL != bind) && (SPAR_ALIAS == SPART_TYPE (bind)) &&
+              (SPAR_BUILT_IN_CALL != SPART_TYPE (bind->_.alias.arg)))
             bind->_.alias.arg = tt_pat;
           t_set_push (&immediate, bind);
         }
@@ -725,6 +779,44 @@ spar_replace_ann_subject_in_current_acc_triples (sparp_t *sparp, SPART *from_sub
         }
       acc_triples = acc_triples->next;
     }
+}
+
+/* True if subj is one of the listed annotation block subjects, or a copy of one. */
+static int
+spar_ann_subject_is_listed (dk_set_t ann_subjs, SPART *subj)
+{
+  if ((NULL == subj) || !SPAR_IS_BLANK_OR_VAR (subj))
+    return 0;
+  DO_SET (SPART *, ann_subj, &ann_subjs)
+    {
+      if (!strcmp (ann_subj->_.var.vname, subj->_.var.vname))
+        return 1;
+    }
+  END_DO_SET ()
+  return 0;
+}
+
+/* The annotation suffix state of the object being parsed is set aside while
+   the content of one of its {| |} blocks is parsed, so an object inside the
+   block neither sees nor consumes the reifiers and blocks of the outer one. */
+static dk_set_t
+spar_ann_suffix_state_save (sparp_t *sparp)
+{
+  dk_set_t saved = NULL;
+  t_set_push (&saved, sparp->sparp_ann_block_subjects);
+  t_set_push (&saved, sparp->sparp_ann_reifier_suffixes);
+  sparp->sparp_ann_reifier_suffixes = NULL;
+  sparp->sparp_ann_block_subjects = NULL;
+  sparp->sparp_ann_pending_reifier = NULL;
+  return saved;
+}
+
+static void
+spar_ann_suffix_state_restore (sparp_t *sparp, dk_set_t saved)
+{
+  sparp->sparp_ann_reifier_suffixes = (dk_set_t)(saved->data);
+  sparp->sparp_ann_block_subjects = (dk_set_t)(saved->next->data);
+  sparp->sparp_ann_pending_reifier = NULL; /* a block, not a reifier, precedes the next suffix */
 }
 
 static int
@@ -855,16 +947,25 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token DESC_L		/*:: PUNCT_SPAR_LAST("DESC") ::*/
 %token DESCRIBE_L	/*:: PUNCT_SPAR_LAST("DESCRIBE") ::*/
 %token DETACH_L		/*:: PUNCT_SPAR_LAST("DETACH") ::*/
+%token DISTANCE_L	/*:: PUNCT_SPAR_LAST("DISTANCE") ::*/
+%token DISTANCE_LIMIT_L	/*:: PUNCT_SPAR_LAST("DISTANCE_LIMIT") ::*/
 %token DISTINCT_L	/*:: PUNCT_SPAR_LAST("DISTINCT") ::*/
 %token DROP_L		/*:: PUNCT_SPAR_LAST("DROP") ::*/
+%token EF_SEARCH_L	/*:: PUNCT_SPAR_LAST("EF_SEARCH") ::*/
+%token EMBEDDING_L	/*:: PUNCT_SPAR_LAST("EMBEDDING") ::*/
 %token ELSE_L		/*:: PUNCT_SPAR_LAST("ELSE") ::*/
 %token END_L		/*:: PUNCT_SPAR_LAST("END") ::*/
 %token EXCLUSIVE_L	/*:: PUNCT_SPAR_LAST("EXCLUSIVE") ::*/
 %token EXISTS_L		/*:: PUNCT_SPAR_LAST("EXISTS") ::*/
 %token false_L		/*:: PUNCT_SPAR_LAST("false") ::*/
 %token FILTER_L		/*:: PUNCT_SPAR_LAST("FILTER") ::*/
+%token FOR_L		/*:: PUNCT_SPAR_LAST("FOR") ::*/
 %token FROM_L		/*:: PUNCT_SPAR_LAST("FROM") ::*/
 %token FUNCTION_L	/*:: PUNCT_SPAR_LAST("FUNCTION") ::*/
+%token FUZZY_L		/*:: PUNCT_SPAR_LAST("FUZZY") ::*/
+%token FUZZY_THRESHOLD_L	/*:: PUNCT_SPAR_LAST("FUZZY_THRESHOLD") ::*/
+%token FUZZY_N_L		/*:: PUNCT_SPAR_LAST("FUZZY_N") ::*/
+%token FUZZY_PREFIX_L	/*:: PUNCT_SPAR_LAST("FUZZY_PREFIX") ::*/
 %token GEO_L		/*:: PUNCT_SPAR_LAST("GEO") ::*/
 %token GRAPH_L		/*:: PUNCT_SPAR_LAST("GRAPH") ::*/
 %token GROUP_L		/*:: PUNCT_SPAR_LAST("GROUP") ::*/
@@ -876,10 +977,12 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token IN_L		/*:: PUNCT_SPAR_LAST("IN") ::*/
 %token INF_L		/*:: PUNCT_SPAR_LAST("INF") ::*/
 %token INDEX_L		/*:: PUNCT_SPAR_LAST("INDEX") ::*/
+%token INDEX_ALL_L	/* Fake: never lexed.  Carries `index *` as an option key, so that a wildcard and a named list are told apart by the key rather than by the shape of the value. */
 %token INFERENCE_L	/*:: PUNCT_SPAR_LAST("INFERENCE") ::*/
 %token INSERT_L		/*:: PUNCT_SPAR_LAST("INSERT") ::*/
 %token INTO_L		/*:: PUNCT_SPAR_LAST("INTO") ::*/
 %token IRI_L		/*:: PUNCT_SPAR_LAST("IRI") ::*/
+%token KEY_L		/*:: PUNCT_SPAR_LAST("KEY") ::*/
 %token LANG_L		/*:: PUNCT_SPAR_LAST("LANG") ::*/
 %token LIBRARY_L	/*:: PUNCT_SPAR_LAST("LIBRARY") ::*/
 %token LIKE_L		/*:: PUNCT_SPAR_LAST("LIKE") ::*/
@@ -887,12 +990,14 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token LITERAL_L	/*:: PUNCT_SPAR_LAST("LITERAL") ::*/
 %token LOCAL_L		/*:: PUNCT_SPAR_LAST("LOCAL") ::*/
 %token LOAD_L		/*:: PUNCT_SPAR_LAST("LOAD") ::*/
+%token MAINTENANCE_L	/*:: PUNCT_SPAR_LAST("MAINTENANCE") ::*/
 %token MACRO_L		/*:: PUNCT_SPAR_LAST("MACRO") ::*/
 %token MAKE_L		/*:: PUNCT_SPAR_LAST("MAKE") ::*/
 %token MAP_L		/*:: PUNCT_SPAR_LAST("MAP") ::*/
 %token MAX_L		/*:: PUNCT_SPAR_LAST("MAX") ::*/
 %token MIN_L		/*:: PUNCT_SPAR_LAST("MIN") ::*/
 %token MINUS_L		/*:: PUNCT_SPAR_LAST("MINUS") ::*/
+%token MODEL_L		/*:: PUNCT_SPAR_LAST("MODEL") ::*/
 %token MODIFY_L		/*:: PUNCT_SPAR_LAST("MODIFY") ::*/
 %token MOVE_L		/*:: PUNCT_SPAR_LAST("MOVE") ::*/
 %token NAMED_L		/*:: PUNCT_SPAR_LAST("NAMED") ::*/
@@ -909,6 +1014,7 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token OF_L		/*:: PUNCT_SPAR_LAST("OF") ::*/
 %token OFFBAND_L	/*:: PUNCT_SPAR_LAST("OFFBAND") ::*/
 %token OFFSET_L		/*:: PUNCT_SPAR_LAST("OFFSET") ::*/
+%token ON_L		/*:: PUNCT_SPAR_LAST("ON") ::*/
 %token OPTIONAL_L	/*:: PUNCT_SPAR_LAST("OPTIONAL") ::*/
 %token OPTION_L		/*:: PUNCT_SPAR_LAST("OPTION") ::*/
 %token ORDER_L		/*:: PUNCT_SPAR_LAST("ORDER") ::*/
@@ -916,7 +1022,9 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token PREDICATE_L	/*:: PUNCT_SPAR_LAST("PREDICATE") ::*/
 %token PREFIX_L		/*:: PUNCT_SPAR_LAST("PREFIX") ::*/
 %token QUAD_L		/*:: PUNCT_SPAR_LAST("QUAD") ::*/
+%token RANKING_L	/*:: PUNCT_SPAR_LAST("RANKING") ::*/
 %token REDUCED_L	/*:: PUNCT_SPAR_LAST("REDUCED") ::*/
+%token REFRESH_L	/*:: PUNCT_SPAR_LAST("REFRESH") ::*/
 %token RETURNS_L	/*:: PUNCT_SPAR_LAST("RETURNS") ::*/
 %token ROLLUP_L		/*:: PUNCT_SPAR_LAST("ROLLUP") ::*/
 %token SAME_AS_L	/*:: PUNCT_SPAR_LAST("SAME_AS") ::*/
@@ -930,6 +1038,7 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token SELECT_L		/*:: PUNCT_SPAR_LAST("SELECT") ::*/
 %token SERVICE_L	/*:: PUNCT_SPAR_LAST("SERVICE") ::*/
 %token SETS_L		/*:: PUNCT_SPAR_LAST("SETS") ::*/
+%token SIMILARITY_L	/*:: PUNCT_SPAR_LAST("SIMILARITY") ::*/
 %token SILENT_L		/*:: PUNCT_SPAR_LAST("SILENT") ::*/
 %token SOFT_L		/*:: PUNCT_SPAR_LAST("SOFT") ::*/
 %token SQLQUERY_L	/*:: PUNCT("SQLQUERY"), SPAR, LAST1("SQLQUERY {"), LAST1("SQLQUERY ("), LAST1("SQLQUERY #cmt\n{"), LAST1("SQLQUERY\r\n("), ERR("SQLQUERY"), ERR("SQLQUERY bad") ::*/
@@ -959,6 +1068,8 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token T_NO_ORDER_L	/*:: PUNCT_SPAR_LAST("T_NO_ORDER") ::*/
 %token T_SHORTEST_ONLY_L	/*:: PUNCT_SPAR_LAST("T_SHORTEST_ONLY") ::*/
 %token T_STEP_L		/*:: PUNCT_SPAR_LAST("T_STEP") ::*/
+%token T_TRAIL_L	/*:: PUNCT_SPAR_LAST("T_TRAIL") ::*/
+%token T_SHORTEST_K_GROUPS_L	/*:: PUNCT_SPAR_LAST("T_SHORTEST_K_GROUPS") ::*/
 %token true_L		/*:: PUNCT_SPAR_LAST("true") ::*/
 %token UNBOUND_L	/*:: PUNCT_SPAR_LAST("UNBOUND") ::*/
 %token UNDEF_L		/*:: PUNCT_SPAR_LAST("UNDEF") ::*/
@@ -966,11 +1077,14 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %token UNNEST_L		/*:: PUNCT_SPAR_LAST("UNNEST") ::*/
 %token USING_L		/*:: PUNCT_SPAR_LAST("USING") ::*/
 %token VALUES_L		/*:: PUNCT_SPAR_LAST("VALUES") ::*/
+%token VECTOR_L		/*:: PUNCT_SPAR_LAST("VECTOR") ::*/
 %token VERSION_L		/*:: PUNCT_SPAR_LAST("VERSION") ::*/
 %token WHEN_L		/*:: PUNCT_SPAR_LAST("WHEN") ::*/
 %token DIR_LTR_L	/*:: PUNCT_SPAR_LAST("~ltr") ::*/
 %token DIR_RTL_L	/*:: PUNCT_SPAR_LAST("~rtl") ::*/
 %token TILDE_L		/*:: PUNCT_SPAR_LAST("~") ::*/
+%token ANN_OPEN_L	/*:: PUNCT_SPAR_LAST("{|") ::*/
+%token ANN_CLOSE_L	/*:: PUNCT_SPAR_LAST("|}") ::*/
 %token WHERE_L		/*:: PUNCT("WHERE"), SPAR, LAST1("WHERE {"), LAST1("WHERE ("), LAST1("WHERE #cmt\n{"), LAST1("WHERE\r\n("), ERR("WHERE"), ERR("WHERE bad") ::*/
 %token WITH_L		/*:: PUNCT_SPAR_LAST("WITH") ::*/
 %token XML_L	/*:: PUNCT_SPAR_LAST("XML") ::*/
@@ -1129,8 +1243,11 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %type <trees> spar_triple_inference_option
 %type <trees> spar_triple_freetext_option
 %type <trees> spar_triple_geo_option
+%type <trees> spar_triple_vector_option
 %type <trees> spar_triple_transit_option
+%type <trees> spar_triple_graph_option
 %type <backstack> spar_triple_option_var_commalist
+%type <backstack> spar_triple_option_iriref_commalist
 %type <token_type> spar_same_as_option
 %type <tree> spar_verb
 %type <tree> spar_object_with_ann
@@ -1231,6 +1348,19 @@ int sparyylex_from_sparp_bufs (caddr_t *yylval, sparp_t *sparp)
 %type <token_type> spar_iol
 %type <nothing> spar_qm_create_quad_storage
 %type <nothing> spar_qm_alter_quad_storage
+%type <nothing> spar_vec_create_vector_index
+%type <nothing> spar_vec_refresh_vector_index
+%type <nothing> spar_vec_drop_vector_index
+%type <trees> spar_vec_index_options_opt
+%type <backstack> spar_vec_index_option_commalist
+%type <trees> spar_vec_index_option
+%type <nothing> spar_vec_shorthand_selector
+%type <nothing> spar_vec_general_selector
+%type <list> spar_vec_from_list_opt
+%type <list> spar_vec_from_list
+%type <box> spar_vec_from_clause
+%type <nothing> spar_vec_on_graph_opt
+%type <nothing> spar_vec_using_model_opt
 %type <tree> spar_qm_drop_quad_storage
 %type <tree> spar_qm_drop_quad_map_mapping
 %type <tree> spar_qm_drop_mapping
@@ -1990,6 +2120,8 @@ spar_bindval
 	| UNDEF_L		{$$ = NULL; }
 	| TRIPLE_TERM_L _LPAR spar_var_or_term spar_tt_predicate_term spar_var_or_term _RPAR TRIPLE_TERM_R {
 		/* RDF 1.2 triple term <<( s p o )>> in BINDINGS */
+		spar_validate_tt_subject_not_literal (sparp_arg, $3);
+		spar_validate_tt_predicate_not_blank (sparp_arg, $4);
 		$$ = spart_make_triple_term_qname (sparp_arg, $3, $4, $5, NULL); }
 	;
 
@@ -2198,6 +2330,7 @@ spar_inline_data_value
 	| UNDEF_L		{$$ = NULL; }
 	| TRIPLE_TERM_L _LPAR spar_var_or_term spar_tt_predicate_term spar_var_or_term _RPAR TRIPLE_TERM_R {
 		/* RDF 1.2 triple term <<( s p o )>> in VALUES */
+		spar_validate_tt_subject_not_literal (sparp_arg, $3);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $4);
 		if (spar_tt_subject_is_invalid_in_bind_or_values ($3))
 		  sparyyerror (sparp_arg, "VALUES does not allow literal or nested triple-term subjects in <<(s p o)>>");
@@ -2378,8 +2511,7 @@ spar_triples1		/* [29*]	Triples1	 ::=  VarOrTerm PropertyListNotEmpty | TriplesN
 		SPART *bound_tt_pat = spar_bound_tt_pattern_of_node (sparp_arg, $1);
 		if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)))
 		  {
-		    dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-		    int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+		    int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 		    if (tt_in_ctor)
 		      {
 		        SPART *tt_subj;
@@ -2504,36 +2636,44 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 	: spar_var_or_term spar_ann_suffixes {
 		if (spar_current_predicate_is_path (sparp_arg))
 		  sparyyerror (sparp_arg, "Annotation syntax does not allow property paths");
-		/* Replace temporary annotation dummy subjects with a real reifier node
-		   and constrain it to match the current (s, p, o) triple term. */
+		/* Each {| |} block that follows no reifier has a subject of its own, made
+		   when the block was parsed: make every one a reifier of the current
+		   (s, p, o).  A block right after a ~ is about that reifier, and is
+		   covered by the reifier suffixes below. */
 		  SPART *main_s = NULL, *main_p = NULL, *main_o = $1;
-		  SPART *ann_subj = NULL;
+		  SPART *tt_obj_node = NULL;
 		  SPART *ann_graph = NULL;
 		  int ann_graph_pushed_for_main = 0;
 		  ccaddr_t s_str = NULL, p_str = NULL, o_str = NULL;
+		  dk_set_t ann_subjs = sparp_arg->sparp_ann_block_subjects;
 		  dk_set_t acc_triples;
+		  dk_set_t obj_gp_st = sparp_env()->spare_context_gp_subtypes;
+		  if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)) &&
+		    !(obj_gp_st && (CONSTRUCT_L == (ptrlong)(obj_gp_st->data))) )
+		    {
+		      /* In WHERE a triple-term object is matched through a generated blank
+		         node, bound by the triple below.  The annotation and reifier
+		         constraints use that node, not the term's own variables, which its
+		         decomposition binds only after them. */
+		      tt_obj_node = spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:tt"), 1);
+		      main_o = tt_obj_node;
+		    }
+		  sparp_arg->sparp_ann_block_subjects = NULL;
+		  sparp_arg->sparp_ann_pending_reifier = NULL;
 		  acc_triples = (dk_set_t)(sparp_env()->spare_acc_triples->data);
-		  while (NULL != acc_triples)
+		  while ((NULL != ann_subjs) && (NULL != acc_triples))
 		    {
 		      SPART *ann_tr = (SPART *)(acc_triples->data);
-		      if ((NULL != ann_tr) && (SPAR_TRIPLE == SPART_TYPE (ann_tr)))
+		      if ((NULL != ann_tr) && (SPAR_TRIPLE == SPART_TYPE (ann_tr)) &&
+		          (NULL != ann_tr->_.triple.tr_graph) &&
+		          spar_ann_subject_is_listed (ann_subjs, ann_tr->_.triple.tr_subject))
 		        {
-		          SPART *ann_subj_cur = ann_tr->_.triple.tr_subject;
-		          if ((NULL != ann_subj_cur) && SPAR_IS_BLANK_OR_VAR (ann_subj_cur))
-		            {
-		              if ((!strncmp (ann_subj_cur->_.var.vname, "ann_reif", 8)) ||
-		                  (!strncmp (ann_subj_cur->_.var.vname, "_:ann", 5)))
-		                {
-		                  ann_subj = ann_subj_cur;
-		                  if (NULL != ann_tr->_.triple.tr_graph)
-		                    ann_graph = (SPART *) t_box_copy_tree ((caddr_t) ann_tr->_.triple.tr_graph);
-		                  break;
-		                }
-		            }
+		          ann_graph = (SPART *) t_box_copy_tree ((caddr_t) ann_tr->_.triple.tr_graph);
+		          break;
 		        }
 		      acc_triples = acc_triples->next;
 		    }
-		  if (NULL != ann_subj)
+		  if (NULL != ann_subjs)
 		    {
 		      if (NULL == ann_graph)
 		        ann_graph = spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "ann_g"));
@@ -2543,18 +2683,13 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		      while (NULL != acc_triples)
 		        {
 		          SPART *ann_tr = (SPART *)(acc_triples->data);
-		          if ((NULL != ann_tr) && (SPAR_TRIPLE == SPART_TYPE (ann_tr)))
-		            {
-		              SPART *ann_subj_cur = ann_tr->_.triple.tr_subject;
-		              if ((NULL != ann_subj_cur) && SPAR_IS_BLANK_OR_VAR (ann_subj_cur) &&
-		                  !strcmp (ann_subj_cur->_.var.vname, ann_subj->_.var.vname) &&
-		                  (NULL == ann_tr->_.triple.tr_graph))
-		                ann_tr->_.triple.tr_graph = (SPART *) t_box_copy_tree ((caddr_t) ann_graph);
-		            }
+		          if ((NULL != ann_tr) && (SPAR_TRIPLE == SPART_TYPE (ann_tr)) &&
+		              (NULL == ann_tr->_.triple.tr_graph) &&
+		              spar_ann_subject_is_listed (ann_subjs, ann_tr->_.triple.tr_subject))
+		            ann_tr->_.triple.tr_graph = (SPART *) t_box_copy_tree ((caddr_t) ann_graph);
 		          acc_triples = acc_triples->next;
 		        }
-		      dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-		      int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+		      int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 		      if (NULL != sparp_env()->spare_context_subjects)
 		        main_s = (SPART *)(sparp_env()->spare_context_subjects->data);
 		      if (NULL != sparp_env()->spare_context_predicates)
@@ -2565,71 +2700,72 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		        p_str = SPAR_LIT_OR_QNAME_VAL (main_p);
 		      if (main_o && SPAR_IS_LIT_OR_QNAME (main_o))
 		        o_str = SPAR_LIT_OR_QNAME_VAL (main_o);
-		      if ((NULL != s_str) && (NULL != p_str) && (NULL != o_str))
+		      DO_SET (SPART *, ann_subj, &ann_subjs)
 		        {
-		          SPART *tt_iri = spart_make_triple_term_qname (sparp_arg, main_s, main_p, main_o, NULL);
-		          SPART *reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
-		            t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
-		          SPART *reifies_subj = ann_subj;
-		          SPART *reifies_obj = tt_iri;
-		          if (tt_in_ctor)
+		          if ((NULL != s_str) && (NULL != p_str) && (NULL != o_str))
 		            {
-		              SPART *tt_reifier_node = spart_make_triple_term_reifier_node (sparp_arg, tt_iri);
-		              spar_replace_ann_subject_in_current_acc_triples (sparp_arg, ann_subj, tt_reifier_node);
-		              reifies_subj = tt_reifier_node;
-		              reifies_obj = spart_make_triple_term_reified_object_node (sparp_arg, tt_iri, tt_reifier_node);
-		            }
-		          spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
-		            (SPART *) t_box_copy_tree ((caddr_t) reifies_subj),
-		            reifies_pred, reifies_obj, NULL, NULL, 0x0);
-		        }
-		      else
-		        {
-		          /* Variable components: keep a SPAR_TRIPLE_TERM node so SQL generation
-		             can emit runtime RDF_STAR_TT_IRI() safely. */
-		          if ((NULL != main_s) && (NULL != main_p) && (NULL != main_o))
-		            {
+		              SPART *tt_iri = spart_make_triple_term_qname (sparp_arg, main_s, main_p, main_o, NULL);
 		              SPART *reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
 		                t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
+		              SPART *reifies_subj = ann_subj;
+		              SPART *reifies_obj = tt_iri;
 		              if (tt_in_ctor)
 		                {
-		                  SPART *tt_iri;
-		                  SPART *tt_reifier_node;
-		                  if (spar_triple_term_has_blank_node_component (main_s) ||
-		                      spar_triple_term_has_blank_node_component (main_p) ||
-		                      spar_triple_term_has_blank_node_component (main_o))
-		                    tt_iri = spart_make_triple_term_qname (sparp_arg, main_s, main_p, main_o, NULL);
-		                  else
-		                    tt_iri = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM,
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_s),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_p),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_o));
-		                  tt_reifier_node = spart_make_triple_term_reifier_node (sparp_arg, tt_iri);
+		                  SPART *tt_reifier_node = spart_make_triple_term_reifier_node (sparp_arg, tt_iri);
 		                  spar_replace_ann_subject_in_current_acc_triples (sparp_arg, ann_subj, tt_reifier_node);
-		                  spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
-		                    (SPART *) t_box_copy_tree ((caddr_t) tt_reifier_node),
-		                    reifies_pred,
-		                    spart_make_triple_term_reified_object_node (sparp_arg, tt_iri, tt_reifier_node),
-		                    NULL, NULL, 0x0);
+		                  reifies_subj = tt_reifier_node;
+		                  reifies_obj = spart_make_triple_term_reified_object_node (sparp_arg, tt_iri, tt_reifier_node);
 		                }
-		              else
+		              spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
+		                (SPART *) t_box_copy_tree ((caddr_t) reifies_subj),
+		                reifies_pred, reifies_obj, NULL, NULL, 0x0);
+		            }
+		          else
+		            {
+		              /* Variable components: keep a SPAR_TRIPLE_TERM node so SQL generation
+		                 can emit runtime RDF_STAR_TT_IRI() safely. */
+		              if ((NULL != main_s) && (NULL != main_p) && (NULL != main_o))
 		                {
-		                  SPART *tt_iri_var = spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "ann_tt_iri"));
-		                  SPART *tt_iri_calc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_IRI",
-		                    (SPART **) t_list (3,
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_s),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_p),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_o)));
-		                  SPART *tt_iri_eq;
-		                  spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
-		                    (SPART *) t_box_copy_tree ((caddr_t) ann_subj),
-		                    reifies_pred, (SPART *) t_box_copy_tree ((caddr_t) tt_iri_var), NULL, NULL, 0x0);
-		                  SPAR_BIN_OP (tt_iri_eq, BOP_EQ,
-		                    (SPART *) t_box_copy_tree ((caddr_t) tt_iri_var), tt_iri_calc);
-		                  spar_gp_add_filter (sparp_arg, tt_iri_eq, 0);
+		                  SPART *reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
+		                    t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
+		                  if (tt_in_ctor)
+		                    {
+		                      SPART *tt_iri;
+		                      SPART *tt_reifier_node;
+		                      /* Minted per solution: from the values of variables, and
+		                         after a blank node inside is (CTOR_OPCODE_TRIPLE_TERM). */
+		                      tt_iri = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM,
+		                        (SPART *) t_box_copy_tree ((caddr_t) main_s),
+		                        (SPART *) t_box_copy_tree ((caddr_t) main_p),
+		                        (SPART *) t_box_copy_tree ((caddr_t) main_o));
+		                      tt_reifier_node = spart_make_triple_term_reifier_node (sparp_arg, tt_iri);
+		                      spar_replace_ann_subject_in_current_acc_triples (sparp_arg, ann_subj, tt_reifier_node);
+		                      spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
+		                        (SPART *) t_box_copy_tree ((caddr_t) tt_reifier_node),
+		                        reifies_pred,
+		                        spart_make_triple_term_reified_object_node (sparp_arg, tt_iri, tt_reifier_node),
+		                        NULL, NULL, 0x0);
+		                    }
+		                  else
+		                    {
+		                      SPART *tt_iri_var = spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "ann_tt_iri"));
+		                      SPART *tt_iri_calc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_IRI",
+		                        (SPART **) t_list (3,
+		                          (SPART *) t_box_copy_tree ((caddr_t) main_s),
+		                          (SPART *) t_box_copy_tree ((caddr_t) main_p),
+		                          (SPART *) t_box_copy_tree ((caddr_t) main_o)));
+		                      SPART *tt_iri_eq;
+		                      spar_gp_add_triplelike (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) ann_graph),
+		                        (SPART *) t_box_copy_tree ((caddr_t) ann_subj),
+		                        reifies_pred, (SPART *) t_box_copy_tree ((caddr_t) tt_iri_var), NULL, NULL, 0x0);
+		                      SPAR_BIN_OP (tt_iri_eq, BOP_EQ,
+		                        (SPART *) t_box_copy_tree ((caddr_t) tt_iri_var), tt_iri_calc);
+		                      spar_gp_add_filter (sparp_arg, tt_iri_eq, 0);
+		                    }
 		                }
 		            }
 		        }
+		      END_DO_SET ()
 		    }
 		/* Emit rdf:reifies triples for accumulated reifier suffixes from ~ syntax.
 		   In CONSTRUCT/INSERT context, each explicit or anonymous reifier gets a
@@ -2639,10 +2775,9 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		    sparp_arg->sparp_ann_reifier_suffixes = NULL;
 		    if (NULL != reifier_suffixes)
 		      {
-		        dk_set_t tt_gp_st_r = sparp_env()->spare_context_gp_subtypes;
-		        int tt_in_ctor_r = (tt_gp_st_r && (CONSTRUCT_L == (ptrlong)(tt_gp_st_r->data)));
+		        int tt_in_ctor_r = spar_in_ctor_template_context (sparp_arg);
 		        {
-		          SPART *main_s_r = NULL, *main_p_r = NULL, *main_o_r = $1;
+		          SPART *main_s_r = NULL, *main_p_r = NULL, *main_o_r = ((NULL != tt_obj_node) ? tt_obj_node : $1);
 		          ccaddr_t s_str_r = NULL, p_str_r = NULL, o_str_r = NULL;
 		          if (NULL != sparp_env()->spare_context_subjects)
 		            main_s_r = (SPART *)(sparp_env()->spare_context_subjects->data);
@@ -2675,20 +2810,16 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		                }
 		              else if ((NULL != main_s_r) && (NULL != main_p_r) && (NULL != main_o_r))
 		                {
-		                  /* Variable triple components: use SPAR_TRIPLE_TERM for runtime IRI */
+		                  /* Variable or blank-node triple components: use SPAR_TRIPLE_TERM for
+		                     the run-time IRI (a blank node inside: CTOR_OPCODE_TRIPLE_TERM) */
 		                  SPART *tt_iri_r;
 		                  SPART *reifies_pred_r;
 		                  SPART *tt_reifies_obj_r;
 		                  dk_set_t iter;
-		                  if (spar_triple_term_has_blank_node_component (main_s_r) ||
-		                      spar_triple_term_has_blank_node_component (main_p_r) ||
-		                      spar_triple_term_has_blank_node_component (main_o_r))
-		                    tt_iri_r = spart_make_triple_term_qname (sparp_arg, main_s_r, main_p_r, main_o_r, NULL);
-		                  else
-		                    tt_iri_r = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM,
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_s_r),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_p_r),
-		                      (SPART *) t_box_copy_tree ((caddr_t) main_o_r));
+		                  tt_iri_r = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM,
+		                    (SPART *) t_box_copy_tree ((caddr_t) main_s_r),
+		                    (SPART *) t_box_copy_tree ((caddr_t) main_p_r),
+		                    (SPART *) t_box_copy_tree ((caddr_t) main_o_r));
 		                  tt_reifies_obj_r = spart_make_triple_term_reified_object_node (sparp_arg, tt_iri_r, NULL);
 		                  reifies_pred_r = spartlist (sparp_arg, 2, SPAR_QNAME,
 		                    t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
@@ -2764,7 +2895,16 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		/* Add the main triple, annotation triples already added by spar_props */
 		{
 		  SPART *bound_tt_pat = spar_bound_tt_pattern_of_node (sparp_arg, $1);
-		  if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)))
+		  dk_set_t main_gp_st = sparp_env()->spare_context_gp_subtypes;
+		  if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)) &&
+		    main_gp_st && (CONSTRUCT_L == (ptrlong)(main_gp_st->data)) )
+		    {
+		      /* In a template the triple term is the object itself, as in
+		         spar_ograph_node; matching it through a blank node is for WHERE. */
+		      spar_gp_add_triplelike (sparp_arg, NULL, NULL, NULL, $1, NULL, NULL, 0x0);
+		      $$ = $1;
+		    }
+		  else if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)))
 		  {
 		    SPART *tt_subj = $1->_.triple_term.subject;
 		    SPART *tt_pred = $1->_.triple_term.predicate;
@@ -2775,7 +2915,8 @@ spar_object_with_ann	/* RDF 1.2 Object with annotation block {| ... |} or reifie
 		        int has_known_o = (tt_obj && SPAR_IS_LIT_OR_QNAME (tt_obj));
 		        SPART *tt_bnode;
 		        dk_set_t bind_revlist = NULL;
-		        tt_bnode = spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:tt"), 1);
+		        tt_bnode = ((NULL != tt_obj_node) ? tt_obj_node :
+		          spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:tt"), 1) );
 		        spar_gp_add_triplelike (sparp_arg, NULL, NULL, NULL, tt_bnode, NULL, NULL, 0x0);
 		        if (has_known_p)
 		          {
@@ -2919,48 +3060,61 @@ spar_ann_suffixes	/* One or more annotation suffixes ({| |} or ~ reifier) */
 	;
 
 spar_ann_suffix		/* Single annotation block or reifier */
-	: _LBRA _BAR {
-		/* Push temporary annotation subject for property list */
-		dk_set_t ann_gp_st = sparp_env()->spare_context_gp_subtypes;
-		int ann_in_ctor = (ann_gp_st && (CONSTRUCT_L == (ptrlong)(ann_gp_st->data)));
-		SPART *ann_s = ann_in_ctor
-		  ? spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:ann"), 1)
-		  : spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "ann_reif"));
+	: ANN_OPEN_L {
+		/* The subject of the block's properties: the reifier of a ~ right before
+		   it (s p o ~ {| ... |}), otherwise a subject of its own, which
+		   spar_object_with_ann makes a reifier of the triple. */
+		int ann_in_ctor = spar_in_ctor_template_context (sparp_arg);
+		SPART *ann_s;
+		if (NULL != sparp_arg->sparp_ann_pending_reifier)
+		  ann_s = (SPART *) t_box_copy_tree ((caddr_t) sparp_arg->sparp_ann_pending_reifier);
+		else
+		  {
+		    ann_s = ann_in_ctor
+		      ? spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:ann"), 1)
+		      : spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "ann_reif"));
+		    t_set_push (&(sparp_arg->sparp_ann_block_subjects), ann_s);
+		  }
+		$<list>$ = spar_ann_suffix_state_save (sparp_arg);
 		sparp_arg->sparp_in_annotation_block++;
 		t_set_push (&(sparp_env()->spare_context_subjects), ann_s);
 		}
-	    spar_props _BAR _RBRA {
+	    spar_props ANN_CLOSE_L {
 		t_set_pop (&(sparp_env()->spare_context_subjects));
 		if (sparp_arg->sparp_in_annotation_block > 0)
 		  sparp_arg->sparp_in_annotation_block--;
+		spar_ann_suffix_state_restore (sparp_arg, $<list>2);
 		}
-	| TILDE_L spar_var_or_term _LBRA _BAR {
+	| TILDE_L spar_var_or_term ANN_OPEN_L {
 		/* Reifier + annotation block: ~reifier {| props |} */
-		dk_set_t ann_gp_st = sparp_env()->spare_context_gp_subtypes;
-		int ann_in_ctor = (ann_gp_st && (CONSTRUCT_L == (ptrlong)(ann_gp_st->data)));
 		SPART *ann_s;
 		t_set_push (&(sparp_arg->sparp_ann_reifier_suffixes), $2);
 		ann_s = (SPART *) t_box_copy_tree ((caddr_t) $2);
+		$<list>$ = spar_ann_suffix_state_save (sparp_arg);
 		sparp_arg->sparp_in_annotation_block++;
 		t_set_push (&(sparp_env()->spare_context_subjects), ann_s);
 		}
-	    spar_props _BAR _RBRA {
+	    spar_props ANN_CLOSE_L {
 		t_set_pop (&(sparp_env()->spare_context_subjects));
 		if (sparp_arg->sparp_in_annotation_block > 0)
 		  sparp_arg->sparp_in_annotation_block--;
+		spar_ann_suffix_state_restore (sparp_arg, $<list>4);
 		}
 	| TILDE_L spar_var_or_term	{
-		/* Bare reifier suffix: record for rdf:reifies emission in spar_object_with_ann */
+		/* Bare reifier suffix: record for rdf:reifies emission in spar_object_with_ann;
+		   a block right after it is about it. */
 		t_set_push (&(sparp_arg->sparp_ann_reifier_suffixes), $2);
+		sparp_arg->sparp_ann_pending_reifier = $2;
 		}
 	| TILDE_L			{
-		/* Anonymous reifier suffix: generate blank node for rdf:reifies emission */
-		dk_set_t ann_gp_st = sparp_env()->spare_context_gp_subtypes;
-		int ann_in_ctor = (ann_gp_st && (CONSTRUCT_L == (ptrlong)(ann_gp_st->data)));
+		/* Anonymous reifier suffix: generate blank node for rdf:reifies emission;
+		   a block right after it is about it. */
+		int ann_in_ctor = spar_in_ctor_template_context (sparp_arg);
 		SPART *anon_reif = ann_in_ctor
 		  ? spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:anon_reif"), 1)
 		  : spar_make_variable (sparp_arg, spar_mkid (sparp_arg, "anon_reif"));
 		t_set_push (&(sparp_arg->sparp_ann_reifier_suffixes), anon_reif);
+		sparp_arg->sparp_ann_pending_reifier = anon_reif;
 		}
 	;
 
@@ -2969,8 +3123,7 @@ spar_ograph_node	/* [Virt]	ObjGraphNode	 ::=  GraphNode TripleOptions?	*/
 		SPART *bound_tt_pat = spar_bound_tt_pattern_of_node (sparp_arg, $1);
 		if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)))
 		  {
-		    dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-		    int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+		    int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 		    if (tt_in_ctor)
 		      {
 		        /* In CONSTRUCT/INSERT templates, preserve true triple-term objects.
@@ -3051,9 +3204,24 @@ spar_triple_option	/* [Virt]	TripleOption	 ::=  'TABLE_OPTION' SPARQL_STRING	*/
 	| spar_triple_geo_option	{
 		SPAR_ERROR_IF_UNSUPPORTED_SYNTAX (SSG_SD_VIRTSPECIFIC, "geo/spatial option");
 		$$ = $1; }
+	| spar_triple_vector_option	{
+		SPAR_ERROR_IF_UNSUPPORTED_SYNTAX (SSG_SD_VIRTSPECIFIC, "vector search option");
+		$$ = $1; }
 	| spar_triple_transit_option	{
 		SPAR_ERROR_IF_UNSUPPORTED_SYNTAX (SSG_SD_TRANSIT, "TRANSITIVE and related options");
 		$$ = $1; }
+	| spar_triple_graph_option	{
+		SPAR_ERROR_IF_UNSUPPORTED_SYNTAX (SSG_SD_VIRTSPECIFIC, "graph analytics option");
+		$$ = $1; }
+	;
+
+spar_triple_graph_option	/* [Virt]	GraphOption	 ::=  PLAIN_ID Expn | PLAIN_ID '(' Var ',' Var ( ',' Var )? ')' | 'GRAPH' ( Q_IRI_REF | QNAME | String )	*/
+	: SPARQL_PLAIN_ID spar_expn	{ $$ = sparp_make_graph_option (sparp_arg, $1, $2, NULL, NULL, NULL); }
+	| SPARQL_PLAIN_ID _LPAR spar_var _COMMA spar_var _RPAR	{ $$ = sparp_make_graph_option (sparp_arg, $1, NULL, $3, $5, NULL); }
+	| SPARQL_PLAIN_ID _LPAR spar_var _COMMA spar_var _COMMA spar_var _RPAR	{ $$ = sparp_make_graph_option (sparp_arg, $1, NULL, $3, $5, $7); }
+	| GRAPH_L Q_IRI_REF		{ $$ = (SPART **)t_list (2, (ptrlong)GRAPH_L, spartlist (sparp_arg, 2, SPAR_QNAME, sparp_expand_q_iri_ref (sparp_arg, $2))); }
+	| GRAPH_L QNAME			{ $$ = (SPART **)t_list (2, (ptrlong)GRAPH_L, spartlist (sparp_arg, 2, SPAR_QNAME, sparp_expand_qname_prefix (sparp_arg, $2))); }
+	| GRAPH_L SPARQL_STRING		{ $$ = (SPART **)t_list (2, (ptrlong)GRAPH_L, spartlist (sparp_arg, 2, SPAR_QNAME, $2)); }
 	;
 
 spar_triple_inference_option
@@ -3080,6 +3248,16 @@ spar_triple_freetext_option
 		$$ = (SPART **)t_list (2, (ptrlong)SCORE_L, $2); }
 	| SCORE_LIMIT_L spar_expn	{	/*... | 'SCORE_LIMIT' Expn	*/
 		$$ = (SPART **)t_list (2, (ptrlong)SCORE_LIMIT_L, $2); }
+	| SIMILARITY_L spar_var		{	/*... | 'SIMILARITY' Var	*/
+		$$ = (SPART **)t_list (2, (ptrlong)SIMILARITY_L, $2); }
+	| FUZZY_L spar_expn		{	/*... | 'FUZZY' Expn (algorithm name)	*/
+		$$ = (SPART **)t_list (2, (ptrlong)FUZZY_L, $2); }
+	| FUZZY_THRESHOLD_L spar_expn	{	/*... | 'FUZZY_THRESHOLD' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)FUZZY_THRESHOLD_L, $2); }
+	| FUZZY_N_L spar_expn		{	/*... | 'FUZZY_N' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)FUZZY_N_L, $2); }
+	| FUZZY_PREFIX_L spar_expn	{	/*... | 'FUZZY_PREFIX' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)FUZZY_PREFIX_L, $2); }
 	;
 
 spar_triple_geo_option
@@ -3087,6 +3265,34 @@ spar_triple_geo_option
 		$$ = (SPART **)t_list (2, (ptrlong)GEO_L, $2); }
 	| PRECISION_L spar_expn		{	/*... | 'PRECISION' Expn	*/
 		$$ = (SPART **)t_list (2, (ptrlong)PRECISION_L, $2); }
+	;
+
+spar_triple_vector_option	/* [Virt]	VectorOption for bif:vector_search	*/
+	: INDEX_L spar_iriref		{	/*... | 'INDEX' IRIref	*/
+		$$ = (SPART **)t_list (2, (ptrlong)INDEX_L, $2); }
+	| INDEX_L _LPAR spar_triple_option_iriref_commalist _RPAR	{	/*... | 'INDEX' '(' IRIref ( ',' IRIref )* ')'	*/
+		/* The parenthesised list, not `index <a>, index <b>`.  A repeated bare
+		   option already parses on every server that has vector search and
+		   quietly searches one of the two, so adopting THAT as the multi-index
+		   spelling would make an old server answer the same query with a subset
+		   of the data, silently.  This form is a syntax error there instead.
+		   It is also how this grammar already spells a list-valued option --
+		   T_IN and T_OUT below. */
+		$$ = (SPART **)t_list (2, (ptrlong)INDEX_L, spartlist (sparp_arg, 2, SPAR_LIST, t_revlist_to_array ($3))); }
+	| INDEX_L _STAR			{	/*... | 'INDEX' '*'	*/
+		$$ = (SPART **)t_list (2, (ptrlong)INDEX_ALL_L, (ptrlong)1); }
+	| RANKING_L SPARQL_PLAIN_ID	{	/*... | 'RANKING' ( 'raw' | 'relevance' )	*/
+		$$ = (SPART **)t_list (2, (ptrlong)RANKING_L, $2); }
+	| RANKING_L SPARQL_STRING	{	/*... | 'RANKING' String	*/
+		$$ = (SPART **)t_list (2, (ptrlong)RANKING_L, $2); }
+	| DISTANCE_L spar_var		{	/*... | 'DISTANCE' Var	*/
+		$$ = (SPART **)t_list (2, (ptrlong)DISTANCE_L, $2); }
+	| DISTANCE_LIMIT_L spar_expn	{	/*... | 'DISTANCE_LIMIT' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)DISTANCE_LIMIT_L, $2); }
+	| LIMIT_L spar_expn		{	/*... | 'LIMIT' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)LIMIT_L, $2); }
+	| EF_SEARCH_L spar_expn		{	/*... | 'EF_SEARCH' Expn	*/
+		$$ = (SPART **)t_list (2, (ptrlong)EF_SEARCH_L, $2); }
 	;
 
 spar_triple_transit_option
@@ -3116,6 +3322,10 @@ spar_triple_transit_option
 		$$ = (SPART **)t_list (2, (ptrlong)T_OUT_L, spartlist (sparp_arg, 2, SPAR_LIST, t_revlist_to_array ($3))); }
 	| T_SHORTEST_ONLY_L		{	/*... | 'T_SHORTEST_ONLY'	*/
 		$$ = (SPART **)t_list (2, (ptrlong)T_SHORTEST_ONLY_L, (ptrlong)1); }
+	| T_SHORTEST_K_GROUPS_L SPARQL_INTEGER	{	/*... | 'T_SHORTEST_K_GROUPS' SPARQL_INTEGER	*/
+		$$ = (SPART **)t_list (2, (ptrlong)T_SHORTEST_K_GROUPS_L, $2); }
+	| T_TRAIL_L			{	/*... | 'T_TRAIL'	*/
+		$$ = (SPART **)t_list (2, (ptrlong)T_TRAIL_L, (ptrlong)1); }
 	| T_STEP_L _LPAR spar_var _RPAR AS_L spar_var		{	/*... | 'T_STEP' '(' ( Var | SPARQL_STRING ) ')' 'AS' Var	*/
 		$$ = (SPART **)t_list (2, (ptrlong)T_STEP_L, spartlist (sparp_arg, 6, SPAR_ALIAS, $3, $6->_.var.vname, SSG_VALMODE_AUTO, (ptrlong)0, (ptrlong)0)); }
 	| T_STEP_L _LPAR SPARQL_STRING _RPAR AS_L spar_var	{ $$ = (SPART **)t_list (2, (ptrlong)T_STEP_L, spartlist (sparp_arg, 6, SPAR_ALIAS, $3, $6->_.var.vname, SSG_VALMODE_AUTO, (ptrlong)0, (ptrlong)0)); }
@@ -3126,6 +3336,11 @@ spar_triple_transit_option
 spar_triple_option_var_commalist
 	: spar_var	{ $$ = NULL; t_set_push (&($$), $1); }
 	| spar_triple_option_var_commalist _COMMA spar_var	{ $$ = $1; t_set_push (&($$), $3); }
+	;
+
+spar_triple_option_iriref_commalist
+	: spar_iriref	{ $$ = NULL; t_set_push (&($$), $1); }
+	| spar_triple_option_iriref_commalist _COMMA spar_iriref	{ $$ = $1; t_set_push (&($$), $3); }
 	;
 
 spar_same_as_option
@@ -3219,7 +3434,7 @@ spar_triples_opt_semi_rsqbra	/* ::=  ';'? ']'	*/
 spar_cons_collection
 	: spar_graph_node {
 		if ((NULL != $1) && (SPAR_TRIPLE_TERM == SPART_TYPE ($1)) &&
-		    !(sparp_env()->spare_context_gp_subtypes && (CONSTRUCT_L == (ptrlong)(sparp_env()->spare_context_gp_subtypes->data))))
+		    !spar_in_ctor_template_context (sparp_arg))
 		  {
 		    SPART *tt_bnode;
 		    dk_set_t bind_revlist = NULL;
@@ -3245,7 +3460,7 @@ spar_cons_collection
 		  bn, NULL, NULL, 0x0 );
 		sparp_env()->spare_context_subjects->data = bn;
 		if ((NULL != $2) && (SPAR_TRIPLE_TERM == SPART_TYPE ($2)) &&
-		    !(sparp_env()->spare_context_gp_subtypes && (CONSTRUCT_L == (ptrlong)(sparp_env()->spare_context_gp_subtypes->data))))
+		    !spar_in_ctor_template_context (sparp_arg))
 		  {
 		    SPART *tt_bnode;
 		    dk_set_t bind_revlist = NULL;
@@ -3275,8 +3490,9 @@ spar_var_or_term	/* [38]	VarOrTerm	 ::=  Var | GraphTerm	*/
 	| spar_graph_term
 	;
 
-spar_tt_predicate_term	/* Triple-term predicate slot; accepts 'a' shorthand for rdf:type. */
-	: spar_var_or_term
+spar_tt_predicate_term	/* RDF 1.2 triple term predicate: VarOrIRIref, not GraphTerm */
+	: spar_var
+	| spar_iriref
 	| a_L					{ $$ = spartlist (sparp_arg, 2, SPAR_QNAME, uname_rdf_ns_uri_type); }
 	;
 
@@ -3409,24 +3625,20 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_L _LPAR spar_var_or_term spar_tt_predicate_term spar_var_or_term _RPAR TRIPLE_TERM_R
 						{
 						  /* RDF 1.2 triple term <<(s p o)>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $3);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $4);
 						  int tt_has_var = (SPAR_IS_BLANK_OR_VAR ($3) || SPAR_IS_BLANK_OR_VAR ($4) || SPAR_IS_BLANK_OR_VAR ($5));
-						  dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-						  int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
-						  if (tt_in_ctor && tt_has_var)
+						  int tt_has_bnode = (spar_triple_term_has_blank_node_component ($3) || spar_triple_term_has_blank_node_component ($5));
+						  int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
+						  if (tt_in_ctor && (tt_has_var || tt_has_bnode))
 						    {
-						      /* Keep legacy variable-template coercion path for now.
-						         Variable <<(s p o)>> in ctor/update annotation templates
-						         currently relies on reifier-node lowering. */
-						      SPART *tt_hash_iri = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM, $3, $4, $5);
-						      SPART *tt_reifier_node = spart_make_triple_term_reifier_node (sparp_arg, tt_hash_iri);
-						      SPART *tt_reifies_obj = spart_make_triple_term_reified_object_node (sparp_arg, tt_hash_iri, tt_reifier_node);
-						      SPART *tt_reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
-						        t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
-						      spar_gp_add_triplelike (sparp_arg, NULL,
-						        (SPART *) t_box_copy_tree ((caddr_t) tt_reifier_node),
-						        tt_reifies_pred, tt_reifies_obj, NULL, NULL, 0x0);
-						      $$ = tt_reifier_node;
+						      /* A template mints the term itself, per solution: from the values
+						         of its variables, and after a blank node inside is made
+						         (CTOR_OPCODE_TRIPLE_TERM).  A triple term is not a reifier;
+						         only << >>, ~ and {| |} introduce one. */
+						      SPART *tt_node = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM, $3, $4, $5);
+						      spar_mark_bare_triple_term_node (sparp_arg, tt_node);
+						      $$ = tt_node;
 						    }
 						  else if (tt_has_var)
 						    {
@@ -3449,10 +3661,10 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TRIPLE_TERM_R
 						{
 						  /* RDF 1.2 shorthand reified triple <<s p o>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 						  int tt_has_var = (SPAR_IS_BLANK_OR_VAR ($2) || SPAR_IS_BLANK_OR_VAR ($3) || SPAR_IS_BLANK_OR_VAR ($4));
-						  dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-						  int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+						  int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 						  if (tt_in_ctor)
 						    {
 						      /* CONSTRUCT/INSERT: generate reifier bnode + rdf:reifies triple */
@@ -3486,13 +3698,17 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L spar_var_or_term TRIPLE_TERM_R
 						{
 						  /* RDF 1.2 triple term with explicit reifier: <<s p o ~id>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
-						  dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-						  int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+						  int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 						  if (tt_in_ctor)
 						    {
-						      /* CONSTRUCT/INSERT: generate explicit reifier + rdf:reifies triple */
-						      SPART *tt_hash_iri = spart_make_triple_term_qname (sparp_arg, $2, $3, $4, NULL);
+						      /* CONSTRUCT/INSERT: generate explicit reifier + rdf:reifies triple.
+						         A term that is not ground is minted per solution: from the values of
+						         its variables, and after a blank node inside is made. */
+						      SPART *tt_hash_iri = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM, $2, $3, $4);
+						      if (spar_tt_is_ground (tt_hash_iri))
+						        tt_hash_iri = spart_make_triple_term_qname (sparp_arg, $2, $3, $4, NULL);
 						      SPART *tt_reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
 						        t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
 						      spar_gp_add_triplelike (sparp_arg, NULL,
@@ -3502,93 +3718,20 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 						    }
 						  else
 						    {
-						      int has_known_s = ($2 && SPAR_IS_LIT_OR_QNAME ($2));
-						      int has_known_p = ($3 && SPAR_IS_LIT_OR_QNAME ($3));
-						      int has_known_o = ($4 && SPAR_IS_LIT_OR_QNAME ($4));
-						      ccaddr_t s_str = has_known_s ? SPAR_LIT_OR_QNAME_VAL ($2) : NULL;
-						      ccaddr_t p_str = has_known_p ? SPAR_LIT_OR_QNAME_VAL ($3) : NULL;
-						      ccaddr_t o_str = has_known_o ? SPAR_LIT_OR_QNAME_VAL ($4) : NULL;
-						      SPART *s_arg = s_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) s_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL);
-						      SPART *p_arg = p_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) p_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL);
-						      SPART *o_arg = o_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) o_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL);
+						      /* WHERE: id rdf:reifies <<( s p o )>>, matched as that long form is, so
+						         the reifier is bound before s, p and o are read from its triple term
+						         and before the rest of the pattern uses it.  Binding them from id
+						         first, before id was bound, emptied the pattern. */
+						      SPART *tt_pat = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM, $2, $3, $4);
+						      SPART *tt_bnode = spar_make_blank_node (sparp_arg, spar_mkid (sparp_arg, "_:tt"), 1);
+						      SPART *tt_reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
+						        t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
 						      dk_set_t bind_revlist = NULL;
-						      spar_gp_add_filter (sparp_arg,
-						        spartlist (sparp_arg, 3, BOP_EQ,
-						          spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_CHECK",
-						            (SPART **) t_list (4,
-						              (SPART *) t_box_copy_tree ((caddr_t) $6),
-						              sparp_tree_full_copy (sparp_arg, s_arg, NULL),
-						              sparp_tree_full_copy (sparp_arg, p_arg, NULL),
-						              sparp_tree_full_copy (sparp_arg, o_arg, NULL))),
-						          spartlist (sparp_arg, 5, SPAR_LIT, t_box_num_nonull (1), NULL, NULL, NULL)),
-						        0);
-						      if (has_known_p)
-						        {
-						          SPART *p_lit = spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) p_str), NULL, NULL, NULL);
-						          if (SPAR_IS_BLANK_OR_VAR ($2))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_S",
-						                (SPART **) t_list (2, (SPART *) t_box_copy_tree ((caddr_t) $6), sparp_tree_full_copy (sparp_arg, p_lit, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $2->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						          if (SPAR_IS_BLANK_OR_VAR ($4))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_O",
-						                (SPART **) t_list (2, (SPART *) t_box_copy_tree ((caddr_t) $6), sparp_tree_full_copy (sparp_arg, p_lit, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $4->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						        }
-						      else if (has_known_s && has_known_o)
-						        {
-						          if (SPAR_IS_BLANK_OR_VAR ($3))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_P",
-						                (SPART **) t_list (3, (SPART *) t_box_copy_tree ((caddr_t) $6),
-						                  spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) s_str), NULL, NULL, NULL),
-						                  spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) o_str), NULL, NULL, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $3->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						        }
-						      else
-						        {
-						          if (SPAR_IS_BLANK_OR_VAR ($2))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_S",
-						                (SPART **) t_list (2,
-						                  (SPART *) t_box_copy_tree ((caddr_t) $6),
-						                  p_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) p_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $2->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						          if (SPAR_IS_BLANK_OR_VAR ($3))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_P",
-						                (SPART **) t_list (3,
-						                  (SPART *) t_box_copy_tree ((caddr_t) $6),
-						                  s_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) s_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL),
-						                  o_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) o_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $3->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						          if (SPAR_IS_BLANK_OR_VAR ($4))
-						            {
-						              SPART *fc = spar_make_funcall (sparp_arg, 0, "sql:RDF_STAR_TT_GET_O",
-						                (SPART **) t_list (2,
-						                  (SPART *) t_box_copy_tree ((caddr_t) $6),
-						                  p_str ? spartlist (sparp_arg, 5, SPAR_LIT, t_box_copy ((caddr_t) p_str), NULL, NULL, NULL) : spartlist (sparp_arg, 5, SPAR_LIT, NULL, NULL, NULL, NULL)));
-						              SPART *alias = spartlist (sparp_arg, 6, SPAR_ALIAS, fc, $4->_.var.vname, SSG_VALMODE_LONG, (ptrlong)0, (ptrlong)0);
-						              alias->_.alias.reruns_may_vary = 0;
-						              t_set_push (&bind_revlist, alias);
-						            }
-						        }
+						      spar_mark_bare_triple_term_node (sparp_arg, tt_pat);
+						      spar_gp_add_triplelike (sparp_arg, NULL,
+						        (SPART *) t_box_copy_tree ((caddr_t) $6),
+						        tt_reifies_pred, tt_bnode, NULL, NULL, 0x0);
+						      spar_tt_decompose_node (sparp_arg, (SPART *) t_box_copy_tree ((caddr_t) tt_bnode), tt_pat, &bind_revlist);
 						      if (NULL != bind_revlist)
 						        spar_gp_finalize_binds (sparp_arg, bind_revlist);
 						      $$ = $6;
@@ -3597,10 +3740,10 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L TRIPLE_TERM_R
 						{
 						  /* RDF 1.2 triple term with anonymous reifier: <<s p o ~>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 						  int tt_has_var = (SPAR_IS_BLANK_OR_VAR ($2) || SPAR_IS_BLANK_OR_VAR ($3) || SPAR_IS_BLANK_OR_VAR ($4));
-						  dk_set_t tt_gp_st = sparp_env()->spare_context_gp_subtypes;
-						  int tt_in_ctor = (tt_gp_st && (CONSTRUCT_L == (ptrlong)(tt_gp_st->data)));
+						  int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
 						  if (tt_in_ctor)
 						    {
 						      /* CONSTRUCT/INSERT: generate anonymous reifier + rdf:reifies triple */
@@ -3631,6 +3774,7 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_ASSERT_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TRIPLE_TERM_ASSERT_R
 						{
 						  /* RDF 1.2 asserted triple term <<{ s p o }>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 						  SPART *tt_hash_iri;
 						  SPART *tt_reifier_node;
@@ -3660,8 +3804,13 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_ASSERT_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L spar_var_or_term TRIPLE_TERM_ASSERT_R
 						{
 						  /* RDF 1.2 asserted triple term with explicit reifier <<{ s p o ~id }>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
-						  SPART *tt_hash_iri = spart_make_triple_term_qname (sparp_arg, $2, $3, $4, NULL);
+						  int tt_in_ctor = spar_in_ctor_template_context (sparp_arg);
+						  /* In a template, a term that is not ground is minted per solution. */
+						  SPART *tt_hash_iri = spartlist (sparp_arg, 4, SPAR_TRIPLE_TERM, $2, $3, $4);
+						  if (!tt_in_ctor || spar_tt_is_ground (tt_hash_iri))
+						    tt_hash_iri = spart_make_triple_term_qname (sparp_arg, $2, $3, $4, NULL);
 						  SPART *tt_reifies_pred = spartlist (sparp_arg, 2, SPAR_QNAME,
 						    t_box_dv_uname_string ("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"));
 						  /* Assert the triple (s, p, o) */
@@ -3678,6 +3827,7 @@ spar_graph_term		/* [42]*	GraphTerm	 ::=  IRIref | RDFLiteral | ( '-' | '+' )? N
 	| TRIPLE_TERM_ASSERT_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L TRIPLE_TERM_ASSERT_R
 						{
 						  /* RDF 1.2 asserted triple term with anonymous reifier <<{ s p o ~ }>> */
+						  spar_validate_tt_subject_not_literal (sparp_arg, $2);
 						  spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 						  SPART *tt_hash_iri;
 						  SPART *tt_reifier_node;
@@ -3876,6 +4026,7 @@ spar_expn		/* [43]	Expn		 ::=  ConditionalOrExpn	( 'AS' ( VAR1 | VAR2 ) ) */
 		sparp_arg->sparp_allow_aggregates_in_expn >>= 1; }
 	| TRIPLE_TERM_L _LPAR spar_var_or_term spar_tt_predicate_term spar_var_or_term _RPAR TRIPLE_TERM_R {
 		/* RDF 1.2 triple term <<( s p o )>> as expression value */
+		spar_validate_tt_subject_not_literal (sparp_arg, $3);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $4);
 		if (sparp_arg->sparp_in_bind_expr)
 		  {
@@ -3897,6 +4048,7 @@ spar_expn		/* [43]	Expn		 ::=  ConditionalOrExpn	( 'AS' ( VAR1 | VAR2 ) ) */
 		} }
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TRIPLE_TERM_R {
 		/* RDF 1.2 shorthand triple term << s p o >> as expression value */
+		spar_validate_tt_subject_not_literal (sparp_arg, $2);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 		if (sparp_arg->sparp_in_bind_expr)
 		  sparyyerror (sparp_arg, "BIND only allows bare triple terms of the form <<(s p o)>>");
@@ -3911,12 +4063,14 @@ spar_expn		/* [43]	Expn		 ::=  ConditionalOrExpn	( 'AS' ( VAR1 | VAR2 ) ) */
 		} }
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L spar_var_or_term TRIPLE_TERM_R {
 		/* RDF 1.2 triple term with explicit reifier << s p o ~ id >> as expression value */
+		spar_validate_tt_subject_not_literal (sparp_arg, $2);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 		if (sparp_arg->sparp_in_bind_expr)
 		  sparyyerror (sparp_arg, "BIND does not allow reified triple terms");
 		$$ = spart_make_triple_term_qname (sparp_arg, $2, $3, $4, $6); }
 	| TRIPLE_TERM_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TILDE_L TRIPLE_TERM_R {
 		/* RDF 1.2 triple term with anonymous reifier << s p o ~ >> as expression value */
+		spar_validate_tt_subject_not_literal (sparp_arg, $2);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 		if (sparp_arg->sparp_in_bind_expr)
 		  sparyyerror (sparp_arg, "BIND does not allow reified triple terms");
@@ -3928,6 +4082,7 @@ spar_expn		/* [43]	Expn		 ::=  ConditionalOrExpn	( 'AS' ( VAR1 | VAR2 ) ) */
 		} }
 	| TRIPLE_TERM_ASSERT_L spar_var_or_term spar_tt_predicate_term spar_var_or_term TRIPLE_TERM_ASSERT_R {
 		/* RDF 1.2 asserted triple term <<{ s p o }>> as expression value */
+		spar_validate_tt_subject_not_literal (sparp_arg, $2);
 		spar_validate_tt_predicate_not_blank (sparp_arg, $3);
 		if (sparp_arg->sparp_in_bind_expr)
 		  sparyyerror (sparp_arg, "BIND does not allow asserted triple terms");
@@ -3994,6 +4149,15 @@ spar_built_in_call	/* [52]*	BuiltInCall	 ::=  */
 		  $$ = spar_make_regex_or_like_or_eq (sparp_arg, args[0], args[1]);
 		else
 		  $$ = sparp_make_builtin_call (sparp_arg, $1, args); }
+	| SUBJECT_L spar_arg_list {
+		SPART **args = (SPART **)(((dk_set_t)NIL_L == $2) ? (SPART **)(t_list(0)) : (SPART **)t_revlist_to_array ($2));
+		$$ = sparp_make_builtin_call (sparp_arg, SPAR_BIF_TRIPLE_SUBJECT, args); }
+	| PREDICATE_L spar_arg_list {
+		SPART **args = (SPART **)(((dk_set_t)NIL_L == $2) ? (SPART **)(t_list(0)) : (SPART **)t_revlist_to_array ($2));
+		$$ = sparp_make_builtin_call (sparp_arg, SPAR_BIF_TRIPLE_PREDICATE, args); }
+	| OBJECT_L spar_arg_list {
+		SPART **args = (SPART **)(((dk_set_t)NIL_L == $2) ? (SPART **)(t_list(0)) : (SPART **)t_revlist_to_array ($2));
+		$$ = sparp_make_builtin_call (sparp_arg, SPAR_BIF_TRIPLE_OBJECT, args); }
 			/*... ( 'STR' '(' Expn ')' ) */
 			/*... | ( 'sameTERM' '(' Expn ',' Expn ')' ) */
 			/*... | ( 'isIRI' '(' Expn ')' ) */
@@ -4506,10 +4670,13 @@ spar_qm_stmts		/* ::=  QmStmt ('.' QmStmt)* */
 	    spar_qm_stmt
 	;
 
-spar_qm_stmt		/* [Virt]	QmStmt		 ::=  QmSimpleStmt | QmCreateStorage | QmAlterStorage	*/
+spar_qm_stmt		/* [Virt]	QmStmt		 ::=  QmSimpleStmt | QmCreateStorage | QmAlterStorage | VecCreateIndex | VecRefreshIndex | VecDropIndex	*/
 	: spar_qm_simple_stmt		{ t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls), $1); }
 	| spar_qm_create_quad_storage
 	| spar_qm_alter_quad_storage
+	| spar_vec_create_vector_index
+	| spar_vec_refresh_vector_index
+	| spar_vec_drop_vector_index
 	;
 
 spar_qm_simple_stmt	/* [Virt]	QmSimpleStmt	 ::=  */
@@ -5109,6 +5276,308 @@ spar_graph_identified_by_opt
 spar_graph_identified_by
 	: GRAPH_L			{}
 	| GRAPH_L IDENTIFIED_L BY_L	{}
+	;
+
+/* PART 3. Vector Index DDL statements */
+
+spar_vec_create_vector_index	/* [Virt]	VecCreateIndex	 ::=  'CREATE' 'VECTOR' 'INDEX' QmIRIrefConst ( VecShorthandSelector | VecGeneralSelector ) VecUsingModel? VecIndexOptions?	*/
+	: CREATE_L VECTOR_L INDEX_L spar_qm_iriref_const_expn {
+		sparp_env()->spare_storage_name = $4;
+		if (dk_set_get_keyword (sparp_arg->sparp_created_jsos, $4, NULL))
+		  spar_error (sparp_arg, "The identifier of Vector Index %.100s is already used in the previous part of the statement", $4);
+		t_set_push (&(sparp_arg->sparp_created_jsos), "Vector Index");
+		t_set_push (&(sparp_arg->sparp_created_jsos), $4);
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_BEGIN_CREATE",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)), NULL ) ); }
+	    spar_vec_shorthand_selector
+	    spar_vec_using_model_opt
+	    spar_vec_index_options_opt {
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_END_CREATE",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)), NULL ) );
+		sparp_env()->spare_storage_name = NULL; }
+	| CREATE_L VECTOR_L INDEX_L spar_qm_iriref_const_expn {
+		sparp_env()->spare_storage_name = $4;
+		if (dk_set_get_keyword (sparp_arg->sparp_created_jsos, $4, NULL))
+		  spar_error (sparp_arg, "The identifier of Vector Index %.100s is already used in the previous part of the statement", $4);
+		t_set_push (&(sparp_arg->sparp_created_jsos), "Vector Index");
+		t_set_push (&(sparp_arg->sparp_created_jsos), $4);
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_BEGIN_CREATE",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)), NULL ) ); }
+	    spar_vec_general_selector
+	    spar_vec_using_model_opt
+	    spar_vec_index_options_opt {
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_END_CREATE",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)), NULL ) );
+		sparp_env()->spare_storage_name = NULL; }
+	;
+
+spar_vec_refresh_vector_index	/* [Virt]	VecRefreshIndex	 ::=  'REFRESH' 'VECTOR' 'INDEX' QmIRIrefConst	*/
+	: REFRESH_L VECTOR_L INDEX_L spar_qm_iriref_const_expn {
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_REFRESH",
+		    (SPART **)t_list (1, $4), NULL ) ); }
+	;
+
+spar_vec_drop_vector_index	/* [Virt]	VecDropIndex	 ::=  'DROP' 'SILENT'? 'VECTOR' 'INDEX' QmIRIrefConst	*/
+	: DROP_L spar_silent_opt VECTOR_L INDEX_L spar_qm_iriref_const_expn {
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_DROP",
+		    (SPART **)t_list (2, $5, $2 /* yes, $2 after $5 */), NULL ) ); }
+	;
+
+spar_vec_shorthand_selector	/* [Virt]	VecShorthandSelector	 ::=  VecOnGraph? 'FOR' 'PREDICATE' IRIref	*/
+	: spar_vec_on_graph_opt FOR_L PREDICATE_L spar_iriref {
+		caddr_t graph_iri;
+		caddr_t pred_iri;
+		graph_iri = (caddr_t) spar_qm_get_local (sparp_arg, GRAPH_L, 0);
+		pred_iri = $4->_.lit.val;
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_SET_SELECTOR",
+		    (SPART **)t_list (4,
+		      t_box_copy (sparp_env()->spare_storage_name),
+		      t_box_dv_short_string ("shorthand"),
+		      graph_iri, pred_iri ),
+		    NULL ) ); }
+	| spar_vec_on_graph_opt FOR_L spar_vec_not_predicate spar_iriref {
+		sparyyerror (sparp_arg, "PREDICATE expected after FOR in a vector index declaration"); }
+	;
+
+spar_vec_not_predicate
+	: SPARQL_BIF	{}
+	| SUBJECT_L	{}
+	| OBJECT_L	{}
+	;
+
+spar_vec_from_clause	/* [Virt]	VecFromClause	 ::=  'FROM' 'NAMED'? IRIref	*/
+	: FROM_L spar_iriref		{ $$ = (caddr_t) t_list (2, t_box_num (0), t_box_copy ($2->_.lit.val)); }
+	| FROM_L NAMED_L spar_iriref	{ $$ = (caddr_t) t_list (2, t_box_num (1), t_box_copy ($3->_.lit.val)); }
+	;
+
+/*  Right-recursive so the clauses keep source order without a reversal pass. */
+spar_vec_from_list
+	: spar_vec_from_clause				{ $$ = t_cons ($1, NULL); }
+	| spar_vec_from_clause spar_vec_from_list	{ $$ = t_cons ($1, $2); }
+	;
+
+spar_vec_from_list_opt
+	: /* empty */			{ $$ = NULL; }
+	| spar_vec_from_list		{ $$ = $1; }
+	;
+
+spar_vec_general_selector	/* [Virt]	VecGeneralSelector	 ::=  'KEY' Var 'EMBEDDING' Var VecFromClause* 'WHERE' GroupGraphPattern	*/
+	: KEY_L spar_var EMBEDDING_L spar_var spar_vec_from_list_opt WHERE_L _LBRA {
+		spar_gp_init (sparp_arg, WHERE_L); }
+	    spar_group_gp {
+		caddr_t where_text = NULL;
+		caddr_t where_prefixes = NULL;
+		caddr_t dataset_text = NULL;
+		caddr_t *default_graphs = NULL;
+		SPART **trig_pairs;
+		/*  Rebuild the dataset clause from the parsed IRIs rather than
+		    scraping it out of the source: the text is re-parsed at refresh
+		    time as part of the enumeration query, so it has to be
+		    well-formed regardless of how it was spelled here.  The default
+		    graphs are also handed to the trigger extractor, which uses them
+		    for triples that are not inside an explicit GRAPH and would
+		    otherwise make the selector non-async-scopable. */
+		{
+		  dk_set_t iter;
+		  int n_default = 0, total = 0;
+		  /*  Size the buffer EXACTLY: a Virtuoso string box's length is the
+		      string's length, so an over-allocated box carries its padding
+		      as trailing characters -- which then land inside the generated
+		      SPARQL and break it.  "FROM <" + iri + "> " is 8 around the
+		      IRI, "FROM NAMED <" + iri + "> " is 14. */
+		  for (iter = $5; NULL != iter; iter = iter->next)
+		    {
+		      caddr_t *pair = (caddr_t *) iter->data;
+		      int is_named = (0 != unbox (pair[0]));
+		      total += (int) strlen ((char *) pair[1]) + (is_named ? 14 : 8);
+		      if (!is_named)
+		        n_default++;
+		    }
+		  if (NULL != $5)
+		    {
+		      caddr_t buf = t_alloc_box (total + 1, DV_SHORT_STRING);
+		      char *w = buf;
+		      int inx = 0;
+		      if (n_default)
+		        default_graphs = (caddr_t *) t_alloc_box (
+		            sizeof (caddr_t) * n_default, DV_ARRAY_OF_POINTER);
+		      for (iter = $5; NULL != iter; iter = iter->next)
+		        {
+		          caddr_t *pair = (caddr_t *) iter->data;
+		          char *iri = (char *) pair[1];
+		          if (0 == unbox (pair[0]))
+		            {
+		              memcpy (w, "FROM <", 6); w += 6;
+		              default_graphs[inx++] = t_box_copy (iri);
+		            }
+		          else
+		            {
+		              memcpy (w, "FROM NAMED <", 12); w += 12;
+		            }
+		          memcpy (w, iri, strlen (iri)); w += strlen (iri);
+		          memcpy (w, "> ", 2); w += 2;
+		        }
+		      w[0] = 0;
+		      dataset_text = buf;
+		    }
+		}
+		/* Extract raw WHERE clause text from source for later refresh */
+		{
+		  caddr_t src = (caddr_t)(sparp_arg->sparp_text);
+		  caddr_t s;
+		  for (s = src; '\0' != s[0]; s++)
+		    {
+		      if (toupper (s[0]) == 'W' && toupper (s[1]) == 'H' &&
+			  toupper (s[2]) == 'E' && toupper (s[3]) == 'R' &&
+			  toupper (s[4]) == 'E')
+		        {
+			  caddr_t brace = strchr (s, '{');
+			  if (NULL != brace)
+			    {
+			      int depth = 1;
+			      caddr_t q = brace + 1;
+			      while (depth > 0 && '\0' != *q)
+			        {
+				  if ('{' == *q) depth++;
+				  else if ('}' == *q) depth--;
+				  q++;
+			        }
+			      where_text = t_box_dv_short_nchars (s, q - s);
+			      break;
+			    }
+			}
+		    }
+		}
+				{
+		  /* Preserve the namespace prefixes in scope at create time so the
+		     general-selector WHERE text stays resolvable when it is re-parsed
+		     standalone at refresh / async-maintenance time.  Without this a
+		     locally-declared PREFIX resolves during this parse but is absent from
+		     the stored SVI_WHERE_TEXT, so the later re-parse fails with "Undefined
+		     namespace prefix".  The set holds interleaved [prefix, uri, ...] pairs
+		     (see the PrefixDecl rule); an empty set leaves where_prefixes NULL and
+		     behaviour unchanged. */
+		  dk_set_t ns_iter;
+		  int total = 0;
+		  for (ns_iter = sparp_env()->spare_namespace_prefixes;
+		       NULL != ns_iter && NULL != ns_iter->next;
+		       ns_iter = ns_iter->next->next)
+		    {
+		      caddr_t pfx = (caddr_t) ns_iter->data;
+		      caddr_t uri = (caddr_t) ns_iter->next->data;
+		      if (NULL != pfx && NULL != uri)
+		        total += 7 + (int) strlen (pfx) + 3 + (int) strlen (uri) + 2;
+		    }
+		  if (total > 0)
+		    {
+		      caddr_t buf = t_alloc_box (total + 1, DV_SHORT_STRING);
+		      char *w = buf;
+		      for (ns_iter = sparp_env()->spare_namespace_prefixes;
+		           NULL != ns_iter && NULL != ns_iter->next;
+		           ns_iter = ns_iter->next->next)
+		        {
+		          caddr_t pfx = (caddr_t) ns_iter->data;
+		          caddr_t uri = (caddr_t) ns_iter->next->data;
+		          if (NULL != pfx && NULL != uri)
+		            {
+		              int lp = (int) strlen (pfx), lu = (int) strlen (uri);
+		              memcpy (w, "PREFIX ", 7); w += 7;
+		              memcpy (w, pfx, lp); w += lp;
+		              memcpy (w, ": <", 3); w += 3;
+		              memcpy (w, uri, lu); w += lu;
+		              memcpy (w, "> ", 2); w += 2;
+		            }
+		        }
+		      w[0] = 0;
+		      where_prefixes = buf;
+		    }
+		}
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_SET_SELECTOR",
+		    (SPART **)t_list (7,
+		      t_box_copy (sparp_env()->spare_storage_name),
+		      t_box_dv_short_string ("general"),
+		      t_box_dv_short_string ($2->_.var.vname),
+		      t_box_dv_short_string ($4->_.var.vname),
+		      where_text,
+		      where_prefixes,
+		      dataset_text ),
+		    NULL ) );
+		/* Extract the (graph, predicate) dependency set from the finalized
+		   WHERE GP tree and dispatch it to VEC_INDEX_SET_TRIGGERS.  This
+		   enables predicate-precise async maintenance for general selectors:
+		   a change to a triple in (G, P) enqueues the changed subject, and
+		   the existing processing path re-evaluates the WHERE for that key.
+		   The helper returns an empty list when the pattern is not
+		   async-scopable (e.g. a triple not inside an explicit GRAPH <iri>);
+		   SET_TRIGGERS stores nothing in that case and SET_OPTIONS later
+		   rejects maintenance = 'async' with an actionable error. */
+		trig_pairs = spar_vec_extract_trigger_pairs (sparp_arg, $9, default_graphs);
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_SET_TRIGGERS",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)),
+		    trig_pairs ) ); }
+	;
+
+spar_vec_on_graph_opt	/* [Virt]	VecOnGraph	 ::=  ('ON' 'GRAPH' ( 'IDENTIFIED' 'BY' )?)? IRIref	*/
+	: ON_L spar_graph_identified_by spar_iriref {
+		spar_qm_push_local (sparp_arg, GRAPH_L, (SPART *)($3->_.lit.val), 0); }
+	| /* empty */	{}
+	;
+
+spar_vec_using_model_opt	/* [Virt]	VecUsingModel	 ::=  'USING' 'MODEL' STRING	*/
+	: USING_L MODEL_L SPARQL_STRING {
+		caddr_t model_name = $3;
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_SET_MODEL",
+		    (SPART **)t_list (2,
+		      t_box_copy (sparp_env()->spare_storage_name),
+		      model_name ),
+		    NULL ) ); }
+	| /* empty */	{}
+	;
+
+spar_vec_index_options_opt	/* [Virt]	VecIndexOptions	 ::=  'WITH' '(' VecIndexOption ( ',' VecIndexOption )* ')'	*/
+	: /* empty */	{ $$ = (SPART **)t_list (0); }
+	| WITH_L _LPAR _RPAR	{ $$ = (SPART **)t_list (0); }
+	| WITH_L _LPAR spar_vec_index_option_commalist _RPAR {
+		SPART **opts = (SPART **)t_revlist_to_array ($3);
+		t_set_push (&(sparp_arg->sparp_e4qm->e4qm_acc_sqls),
+		  spar_make_qm_sql (sparp_arg, "DB.DBA.VEC_INDEX_SET_OPTIONS",
+		    (SPART **)t_list (1, t_box_copy (sparp_env()->spare_storage_name)),
+		    opts ) );
+		$$ = opts; }
+	;
+
+spar_vec_index_option_commalist	/* ::=  VecIndexOption ( ',' VecIndexOption )*	*/
+	: spar_vec_index_option {
+		$$ = NULL;
+		t_set_push (&($$), $1[0]);
+		t_set_push (&($$), $1[1]); }
+	| spar_vec_index_option_commalist _COMMA spar_vec_index_option {
+		$$ = $1;
+		t_set_push (&($$), $3[0]);
+		t_set_push (&($$), $3[1]); }
+	;
+
+spar_vec_index_option	/* [Virt]	VecIndexOption	 ::=  PLAIN_ID '=' ( INTEGER | STRING )	*/
+	: SPARQL_PLAIN_ID _EQ SPARQL_INTEGER {
+		$$ = (SPART **)t_list (2, t_box_dv_uname_string ($1), $3); }
+	| SPARQL_PLAIN_ID _EQ SPARQL_STRING {
+		$$ = (SPART **)t_list (2, t_box_dv_uname_string ($1), $3); }
+	| DISTANCE_L _EQ SPARQL_STRING {
+		$$ = (SPART **)t_list (2, t_box_dv_uname_string ("distance"), $3); }
+	| EF_SEARCH_L _EQ SPARQL_INTEGER {
+		$$ = (SPART **)t_list (2, t_box_dv_uname_string ("ef_search"), $3); }
+	| MAINTENANCE_L _EQ SPARQL_STRING {
+		$$ = (SPART **)t_list (2, t_box_dv_uname_string ("maintenance"), $3); }
 	;
 
 spar_opt_dot_and_end

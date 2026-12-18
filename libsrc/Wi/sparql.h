@@ -182,6 +182,7 @@ extern void sparp_debug_weird (struct sparp_s *sparp, const char *file, int line
 #define SPAR_BIF_SAMEVALUE			(ptrlong)1178
 #define SPAR_BIF_CONTAINS_TOKEN			(ptrlong)1179
 #define SPAR_BIF_FORMAT_NUMBER			(ptrlong)1180
+#define SPAR_BIF_VECTOR_SEARCH			(ptrlong)1181
 
 #define SPAR_SML_CREATE			(ptrlong)1201
 #define SPAR_SML_DROP			(ptrlong)1202
@@ -437,6 +438,11 @@ typedef struct sparp_s {
   int sparp_syntax_exceptions;		/*!< Bitmask of syntax exceptions, 0 for default, can be nonzero for remote endpoints or for testing etc. */
   int sparp_inner_permitted_syntax;	/*!< The value of last define lang:dialect, it will be assigned to sparp_permitted_syntax for the subquery, -1 before set */
   int sparp_unictr;			/*!< Unique counter for objects */
+  /*! Pending OPTION (edges (?a, ?b)) rewrites: t_list (3, graph_var_name,
+      subj_var, obj_var).  NULL for every query that never wrote the option,
+      which is the O(1) test that keeps this off everyone else's path. */
+  dk_set_t sparp_edges_pending;
+  int sparp_has_graph_bif;	/*!< Nonzero once a graph analytics BIF has been seen in this parse, so the expression-position scope injection can skip the tree walk entirely for every query that has none. */
 /* Environment of yacc */
   sparp_env_t * sparp_env;
   int sparp_lexem_buf_len;
@@ -454,7 +460,10 @@ typedef struct sparp_s {
   int sparp_query_uses_sinvs;		/*!< Nonzero if there is at least one SERVICE invocation in the whole source query, (not in the current SELECT!). This forces (re) composing of \c sinv.param_varnames and \c sinv.rset_varnames lists */
   int sparp_disable_big_const;		/*!< INSERT DATA requires either an sql_comp_t for ssl or define sql:big-data-const 0. The define sets this value to 1 */
   dk_set_t sparp_created_jsos;		/*!< Get-keyword style list of created JS objects. Object IRIs are keys, types (as free-text const char *) are values. This is solely for early (and incomplete) detection of probable errors. */
+  int sparp_query_uses_triple_terms;	/*!< Nonzero if the source query builds a triple term, by <<( )>> or TRIPLE(); ORDER BY then sorts by kind of term first */
   dk_set_t sparp_bare_tt_nodes;		/*!< Set of SPAR_TRIPLE_TERM nodes built from <<(s p o)>> syntax; used by parser-only validation rules. */
+  dk_set_t sparp_tt_helper_patterns;	/*!< Names of generated blank nodes that stand for matched triple terms in WHERE patterns, each followed by its SPAR_TRIPLE_TERM pattern; DELETE WHERE and CONSTRUCT WHERE put the pattern back into the template. */
+  dk_set_t sparp_trans_starts;		/*!< Start point subqueries made for transitive triples with both ends unbound, attached after parsing if the ends are really unbound. */
 /* Environment of lex */
   size_t sparp_text_ofs;
   size_t sparp_text_len;
@@ -497,6 +506,8 @@ typedef struct sparp_s {
   int sparp_globals_mode;		/*!< Flags if all global parameters are translated into ':N' because they're passed via 'params' argument of exec() inside a procedure view, */
   int sparp_global_num_offset;		/*!< If \c sparp_globals_mode is set to \c SPARE_GLOBALS_ARE_COLONUMBERED then numbers of 'app-specific' global parameters starts from \c sparp_global_num_offset up, some number of first params are system-specific. */
   dk_set_t sparp_ann_reifier_suffixes;	/*!< Accumulated reifier nodes from ~ annotation suffixes, consumed by spar_object_with_ann */
+  dk_set_t sparp_ann_block_subjects;	/*!< Subjects of the {| |} blocks of the current object that follow no reifier, each made a reifier by spar_object_with_ann */
+  SPART *sparp_ann_pending_reifier;	/*!< Reifier of the ~ suffix just parsed: a {| |} block right after it is about that reifier */
 } sparp_t;
 
 
@@ -996,6 +1007,26 @@ extern SPART* spartlist_with_tail (sparp_t *sparp, ptrlong length, caddr_t tail,
 
 extern caddr_t sparp_expand_qname_prefix (sparp_t *sparp, caddr_t qname);
 extern caddr_t sparp_expand_q_iri_ref (sparp_t *sparp, caddr_t ref);
+extern int spar_in_ctor_template_context (sparp_t *sparp);
+
+/* Options of a graph analytics predicate, OPTION (damping 0.85, ...).  Option
+   names, not keywords: the grammar reads a plain name and
+   sparp_make_graph_option() maps it.  They key the option list next to tokens
+   such as SCORE_L, hence the values above every token number. */
+#define SPAR_GOPT_DAMPING		10001
+#define SPAR_GOPT_MAX_ITER		10002
+#define SPAR_GOPT_TOLERANCE		10003
+#define SPAR_GOPT_NORMALIZED		10004
+#define SPAR_GOPT_DIRECTED		10005
+#define SPAR_GOPT_RESOLUTION		10006
+#define SPAR_GOPT_DIRECTION		10007
+#define SPAR_GOPT_RETURN_TYPE		10008
+#define SPAR_GOPT_WEIGHT		10009
+#define SPAR_GOPT_MODE			10010
+#define SPAR_GOPT_EDGES			10011
+#define SPAR_GOPT_EDGE_PREDICATE	10012
+#define SPAR_GOPT_SOURCE_NODE		10013
+extern SPART **sparp_make_graph_option (sparp_t *sparp, caddr_t name, SPART *val, SPART *e_from, SPART *e_to, SPART *e_weight);
 
 extern caddr_t sparp_graph_sec_iri_to_id_nosignal (sparp_t *sparp, ccaddr_t qname);
 extern caddr_t sparp_graph_sec_id_to_iri_nosignal (sparp_t *sparp, iri_id_t iid);
@@ -1023,6 +1054,7 @@ extern SPART *spar_gp_finalize (sparp_t *sparp, SPART **options);
 extern SPART *spar_gp_finalize_with_subquery (sparp_t *sparp, SPART **options, SPART *subquery);
 extern SPART *spar_gp_finalize_with_inline_data (sparp_t *sparp, SPART **vars, SPART ***rows);
 extern void spar_gp_add_member (sparp_t *sparp, SPART *memb);
+extern void spar_attach_trans_starts (sparp_t *sparp, SPART *req_top);
 #define SPAR_TRIPLE_TRICK_TRANSITIVE	0x1 /*!< Make transitive subquery or a repeating property path, due to transitivity in inference rules or options */
 #define SPAR_TRIPLE_TRICK_INV_UNION	0x2 /*!< Make union gp or property path leaf with '^', due to inverse properties in inference rules */
 #define SPAR_TRIPLE_TRICK_MACRO		0x4 /*!< Check triple pattern for matchong to macro signatures and make macro invocation instead of a triple */
@@ -1045,6 +1077,8 @@ extern caddr_t spar_filter_is_freetext_or_rtree (sparp_t *sparp, SPART *filt, SP
 #define SPAR_TRIPLE_FOR_FT_SHOULD_EXIST		0x04
 extern SPART *sparp_find_triple_with_var_obj_of_freetext (sparp_t *sparp, SPART *gp, SPART *filt, int make_ft_type_check);
 extern void sparp_distinct_varnames_of_tree (sparp_t *sparp, SPART *tree, dk_set_t *acc);
+/*! Adds the variables of a VALUES group to \c acc; sparp_distinct_varnames_of_tree() does not see them. */
+extern void sparp_values_varnames_of_gp (SPART *memb, dk_set_t *acc);
 extern void spar_gp_finalize_binds (sparp_t *sparp, dk_set_t bind_revlist);
 extern void spar_gp_add_filter (sparp_t *sparp, SPART *filt, int filt_is_movable);
 extern void spar_gp_add_filters_for_graph (sparp_t *sparp, SPART *graph_expn, int graph_is_named, int suppress_filters_for_good_names);
@@ -1187,6 +1221,13 @@ extern void spar_qm_find_all_conditions (sparp_t *sparp, dk_set_t map_aliases, d
 extern SPART *spar_make_qm_sql (sparp_t *sparp, const char *fname, SPART **fixed, SPART **named);
 extern SPART *spar_make_vector_qm_sql (sparp_t *sparp, SPART **fixed);
 extern SPART *spar_make_topmost_qm_sql (sparp_t *sparp);
+
+/*! Walks a finalized WHERE group-graph-pattern tree of a general (KEY/EMBEDDING/
+   WHERE) SPARQL vector index and returns a flat t-boxed SPART ** array of
+   [graph_iri_1, pred_iri_1, ...] trigger pairs for predicate-precise async
+   maintenance.  Returns an empty list if the pattern is not async-scopable
+   (any triple not inside an explicit GRAPH <iri>).  See sparql_tree.c. */
+extern SPART **spar_vec_extract_trigger_pairs (sparp_t *sparp, SPART *where_gp, caddr_t *default_graphs);
 extern SPART *spar_qm_make_empty_mapping (sparp_t *sparp, caddr_t qm_id, SPART **options);
 extern SPART *spar_qm_make_real_mapping (sparp_t *sparp, caddr_t qm_id, SPART **options);
 

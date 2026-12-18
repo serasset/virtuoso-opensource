@@ -89,8 +89,14 @@ typedef struct op_table_s
   ST           *ot_text_start;
   ST           *ot_text_end;
   ST           *ot_text_score_limit;
+  ST           *ot_text_fuzzy_algo;       /*!< Algorithm name: 'jaro_winkler', 'levenshtein', 'ngram_cosine' */
+  ST           *ot_text_fuzzy_threshold;  /*!< Similarity threshold 0.0..1.0 */
+  ST           *ot_text_fuzzy_n;          /*!< N-gram size for ngram_cosine (default 2) */
+  ST           *ot_text_fuzzy_prefix;     /*!< Prefix length for candidate scan (default 2, range 1-4) */
   op_virt_col_t **ot_text_offband;
   op_virt_col_t *ot_text_score;
+  op_virt_col_t *ot_text_distance;     /*!< Output column for fuzzy edit distance (Levenshtein only) */
+  op_virt_col_t *ot_text_similarity;   /*!< Output column for fuzzy similarity score (0.0..1.0) */
   ST 	       *ot_text;
   ST           *ot_base_uri;
   op_virt_col_t *ot_xpath_value;
@@ -99,6 +105,16 @@ typedef struct op_table_s
   ST *		ot_geo;
   ST *		ot_geo_rdf;
   ST *		ot_geo_prec;
+  /* Vector ANN search members (M3) */
+  ST *           ot_vec_query;	/*!< Query vector for ANN search */
+  ST *           ot_vec_query_text;	/*!< Raw text for ANN search; embedded by vvec_search_node instead of a query-vector BIF */
+  ST *           ot_vec_k;	/*!< k parameter for ANN */
+  ST *           ot_vec_ef_search;	/*!< ef_search parameter */
+  dbe_key_t *    ot_vec_index;	/*!< Vector index key, if ANN plan chosen */
+  op_virt_col_t *ot_vec_distance;	/*!< Distance output column */
+  op_virt_col_t *ot_vec_similarity;	/*!< Similarity output column, wired to vsn_similarity only inside sqlg_vvec_search_node's real codegen (never during optimize-phase table placement, which can run speculatively via sqlo_hash_filler) */
+  dk_set_t       ot_vec_row_calls;	/*!< X_SIMILAR CALL_STMT trees to rewrite to reference ot_vec_similarity, but only if/when sqlg_vvec_search_node actually runs for this table; if leading ANN is suppressed during placement, sqlg_vvec_search_node never runs and these are left untouched in their safe __VEC_INDEX_ROW_SIMILARITY form */
+  dbe_key_t *    ot_vec_rdf_key;	/*!< knnSimilar (O, ...) on RDF_QUAD: the vector index on DB.DBA.RDF_OBJ */
   /* hash join */
   setp_node_t * 	ot_hash_filler;
   int		ot_fixed_order;
@@ -245,6 +261,7 @@ struct df_elt_s
       df_elt_t **	after_join_test;
       df_elt_t **	vdb_join_test; /* the part of a remote table's join test that must be done on the vdb */
       dk_set (df_elt_t*)	out_cols;
+      dk_set (df_elt_t*)	vc_out_cols; /* virtual cols read from the probe side of a hash join, carried by the hash */
 
       bitf_t is_being_placed; /* true while laying out preds for this */
       bitf_t is_unique:1;
@@ -254,6 +271,7 @@ struct df_elt_s
       bitf_t is_text_order:1;
       bitf_t text_only:1;
       bitf_t is_xcontains:1;
+      bitf_t is_vec_order:1;	/*!< If vector ANN drives the ordering (M3) */
       bitf_t is_locus_first:1;
       bitf_t is_leaf:1;
       bitf_t is_cl_part_first:1;
@@ -266,6 +284,7 @@ struct df_elt_s
       df_elt_t         *xpath_pred;
       data_source_t *	text_node;
       data_source_t *	xpath_node;
+      data_source_t *	vvec_search_node;	/*!< Vector ANN search node (M3) */
 
       /* hash join */
       df_elt_t *	hash_filler;
@@ -674,6 +693,7 @@ int sqlo_oby_exp_cols (sqlo_t * so, ST * dt, ST** oby);
 void sqlo_scope (sqlo_t * so, ST ** ptree);
 df_elt_t * sqlo_df (sqlo_t * so, ST * tree);
 df_elt_t * sqlo_df_virt_col (sqlo_t * so, op_virt_col_t * vc);
+op_virt_col_t * sqlo_virtual_col_crr (sqlo_t * so, op_table_t * ot, const char * name, dtp_t dtp, int is_out);
 op_table_t * sqlo_find_dt (sqlo_t * so, ST * tree);
 op_table_t * sqlo_cname_ot (sqlo_t *, char * cname);
 op_table_t * sqlo_cname_ot_1 (sqlo_t *, char * cname, int gpf_if_not);
@@ -834,6 +854,9 @@ int64 dbe_key_count (dbe_key_t * key);
 int sqlo_is_seq_in_oby_order (sqlo_t * so, df_elt_t * dfe, df_elt_t * last_tb);
 void sqlg_find_aggregate_sqt (dbe_schema_t *schema, sql_type_t *arg_sqt, ST *fref, sql_type_t *res_sqt);
 void sqlg_rdf_inf ( df_elt_t * tb_dfe, data_source_t * ts, data_source_t ** q_head);
+void sqlo_rdf_inf_out_cols (sqlo_t * so, df_elt_t * tb_dfe);
+float sqlo_rdf_inf_card (df_elt_t * tb_dfe);
+df_elt_t * sqlo_place_col (sqlo_t * so, df_elt_t * super, df_elt_t * dfe);
 void sqlg_outer_with_iters (df_elt_t * tb_dfe, data_source_t * ts, data_source_t ** head);
 data_source_t * qn_next (data_source_t * qn);
 caddr_t sqlo_iri_constant_name (ST* tree);
@@ -858,6 +881,8 @@ void sinv_sqlo_check_col_val (ST **pcol, ST **pval, dk_set_t *acol, dk_set_t *av
 sinv_map_t * sinv_call_map (ST * tree, client_connection_t * cli);
 int sqlo_is_contains_vdb_tb (sqlo_t *so, op_table_t *ot, char ctype, ST **args);
 int sel_n_breakup (ST* sel);
+#define SEL_HAS_GROUPING_SETS(sel) \
+  (BOX_ELEMENTS_0 ((sel)->_.select_stmt.table_exp) > 8 && BOX_ELEMENTS_0 ((sel)->_.select_stmt.table_exp->_.table_exp.group_by_full) > 1)
 df_elt_t ** sqlo_in_list (df_elt_t * pred, df_elt_t *tb_dfe, caddr_t name);
 dbe_column_t *  cp_left_col (df_elt_t * cp);
 df_elt_t ** sqlo_pred_body (sqlo_t * so, locus_t * loc, df_elt_t * tb_dfe, df_elt_t * pred);
@@ -927,6 +952,9 @@ void dfe_text_cost (df_elt_t * dfe, float *u1, float * a1, int text_order_anyway
 void sqlo_choose_index_path (sqlo_t * so, df_elt_t * tb_dfe, dk_set_t * col_preds_ret, dk_set_t * after_preds_ret);
 void sqlg_text_node (sqlo_t * so, df_elt_t * tb_dfe, index_choice_t * ic);
 void sqlg_xpath_node (sqlo_t * so, df_elt_t * tb_dfe);
+void sqlg_vvec_search_node (sqlo_t * so, df_elt_t * tb_dfe, index_choice_t * ic);
+void sqlo_knn_similar_args (ST ** args, caddr_t * inx_name_ret, ST ** k_ret);
+dbe_key_t * sqlo_knn_similar_key (sqlo_t * so, ST ** args);	/*!< M3: Vector ANN search node */
 inx_op_t * sqlg_inx_op (sqlo_t * so, df_elt_t * tb_dfe, df_inx_op_t * dio, inx_op_t * parent_iop);
 key_source_t * sqlg_key_source_create (sqlo_t * so, df_elt_t * tb_dfe, dbe_key_t * key);
 void sqlg_non_index_ins (df_elt_t * tb_dfe);
@@ -958,8 +986,11 @@ float dfe_join_score_jp (sqlo_t * so, op_table_t * ot,  df_elt_t *tb_dfe, dk_set
 int  dfe_is_quad (df_elt_t * tb_dfe);
 char * dfe_p_const_abbrev (df_elt_t * tb_dfe);
 int sqlo_hash_fill_join (sqlo_t * so, df_elt_t * hash_ref_tb, df_elt_t ** fill_ret, dk_set_t org_preds, dk_set_t hash_keys, float ref_card);
+int sqlo_virtual_cols_refd (op_table_t * dt_ot, op_table_t * ot);
 void dfe_unplace_fill_join (df_elt_t * fill_dt, df_elt_t * tb_dfe, dk_set_t org_preds);
 int st_is_call (ST * tree, char * f, int n_args);
+int sqlo_is_oby_key_completion (op_table_t * ot, df_elt_t * sel_dfe);
+extern int enable_ro2sq_late_complete;
 df_elt_t * dfe_container (sqlo_t * so, int type, df_elt_t * super);
 float dfe_hash_fill_cond_card (df_elt_t * tb_dfe);
 float sqlo_hash_ins_cost (df_elt_t * dfe, float card, dk_set_t cols, float * size_ret);

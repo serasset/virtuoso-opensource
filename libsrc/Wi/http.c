@@ -2095,31 +2095,26 @@ ws_split_ac_header (const caddr_t header)
   return (caddr_t *)list_to_array (dk_set_nreverse (set));
 }
 
+/* not via strses + CATCH_READ_FAIL: `lines' is indeterminate after the longjmp (C99 7.13.2.1) */
 static caddr_t *
 ws_header_line_to_array (caddr_t string)
 {
-  int len;
-  char buf [HTTP_MAX_REQUEST_LEN];
   dk_set_t lines = NULL;
-  caddr_t * headers = NULL;
-  dk_session_t * ses = NULL;
+  const char *pos, *end, *eol;
 
-  ses = strses_allocate ();
-  session_buffered_write (ses, string, box_length (string) - 1);
-  CATCH_READ_FAIL (ses)
+  if (!DV_STRINGP (string))
+    return (caddr_t *) list_to_array (NULL);
+  pos = string;
+  end = string + box_length (string) - 1;	/* the trailing NUL is not part of the block */
+  while (pos < end)
     {
-      for (;;)
-	{
-	  len = dks_read_line (ses, buf, sizeof (buf));
-	  if (0 != len)
-	    dk_set_push (&lines, box_line (buf, len));
-	}
-
+      int len;
+      eol = (const char *) memchr (pos, '\n', end - pos);
+      len = (int) ((NULL != eol ? eol + 1 : end) - pos);
+      dk_set_push (&lines, box_line ((char *) pos, len));
+      pos += len;
     }
-  END_READ_FAIL (ses);
-  dk_free_box ((caddr_t)ses);
-  headers = (caddr_t *) list_to_array (dk_set_nreverse (lines));
-  return headers;
+  return (caddr_t *) list_to_array (dk_set_nreverse (lines));
 }
 
 static const char *
@@ -3597,6 +3592,21 @@ ws_connection_vars_clear (client_connection_t * cli)
 {
   caddr_t *name, *val;
   id_hash_iterator_t it;
+  /* Anything the graph module scoped to this connection goes at the end of
+   * the request, not at the end of the connection.
+   *
+   * A transient graph is owned by the session that made it, which is the
+   * right boundary for a client that holds its own connection.  The HTTP
+   * server does not: it answers from a pool, and every unauthenticated
+   * request runs as the same SPARQL user, so (connection, user) is the
+   * same tuple for requests that have nothing to do with each other.
+   * Without this, one caller's graph is readable by the next caller who
+   * names the IRI -- and GRAPH_SHORTEST_PATH returns node IRIs, so that
+   * discloses the data and not just its shape.
+   *
+   * Before the early return below, which only concerns connection vars. */
+  if (graph_session_drop)
+    graph_session_drop (cli);
   if (!cli->cli_globals->ht_count) /* was if (!cli->cli_globals_dirty) ... but this is not quite correct */
     return;
   id_hash_iterator (&it, cli->cli_globals);
@@ -4542,7 +4552,7 @@ do_file:
 
   if (ws->ws_flushed)
     {
-      if (IS_CHUNKED_OUTPUT (ws))
+      if ((1 == ws->ws_flushed || ws->ws_status_code > 399) && IS_CHUNKED_OUTPUT (ws))
 	{
 	  char tmp[20];
 	  volatile int len = strses_length (ws->ws_strses);
@@ -4563,9 +4573,8 @@ do_file:
 	      ws_write_failed (ws);
 	    }
 	  END_WRITE_FAIL (ws->ws_session);
-	  CHUNKED_STATE_CLEAR(ws);
 	}
-
+      CHUNKED_STATE_CLEAR(ws); /* reset always chunked strses serializer */
       strses_flush (ws->ws_strses);
     }
 /* XXX: moved before post processing hook
@@ -8148,7 +8157,7 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   query_instance_t * qi = (query_instance_t *) qst;
   ws_connection_t *ws;
   int is_chunked = 0, try_chunked = 0, saved_try_pipeline;
-  int go_direct = 0;
+  int go_direct = 0, sse_compat = 0;
   const char *code;
   ptrlong res = 0;
 
@@ -8161,6 +8170,7 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   if (IS_CHUNKED_OUTPUT (ws))
     {
       volatile int len = strses_length (ws->ws_strses);
+      int abort_chunked = (BOX_ELEMENTS (args) > 0 && 4 == bif_long_arg (qst, args, 0, "http_flush"));
       CATCH_WRITE_FAIL (ws->ws_session)
 	{
 	  if (len > 0)
@@ -8181,6 +8191,14 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 	    *err_ret = srv_make_new_error ("42000", "HT061", "Write to HTTP client output stream failed");
 	}
       END_WRITE_FAIL (ws->ws_session);
+      if (abort_chunked)
+	{
+	  /* no terminating zero chunk, so the client sees a truncated body instead of a complete one */
+	  CHUNKED_STATE_CLEAR (ws);
+	  strses_flush (ws->ws_strses);
+	  ws->ws_try_pipeline = 0;
+	  ws_write_failed (ws);
+	}
       return box_num (res);
     }
 
@@ -8194,6 +8212,7 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 	{
 	  case 1 : try_chunked = 1; break;
           case 2 : go_direct = 1; break;
+          case 3 : sse_compat = 1; try_chunked = 1; break;
 	}
 
       if (ws->ws_method != WM_HEAD && ws->ws_method != WM_OPTIONS && ws->ws_proto_no > 10)
@@ -8202,7 +8221,10 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 
   code = "HTTP/1.1 200 OK";
 
-  ws->ws_try_pipeline = 0;
+  if (sse_compat)
+    ws->ws_try_pipeline = 1;
+  else
+    ws->ws_try_pipeline = 0;
   if (is_chunked)
     {
       ws_make_chunked (qi, ws);
@@ -8224,7 +8246,7 @@ bif_http_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
     }
 
   ws_strses_reply (ws, code);
-  ws->ws_flushed = 1;
+  ws->ws_flushed = 1 << sse_compat;
 
   if (!is_chunked && !go_direct && !ws->ws_session->dks_to_close)
     {
@@ -11339,12 +11361,31 @@ bif_http_url_cache_remove (caddr_t * qst, caddr_t * err_ret, state_slot_t ** arg
   return NO_CADDR_T;
 }
 
+/* The ACL and URL-cache hashes, separated from loading their contents.
+
+   http_acl_set / http_acl_get / http_acl_remove / http_acl_stats and
+   http_url_cache_get / http_url_cache_remove are ordinary BIFs: a DBA can call
+   any of them whether or not this server has an HTTP listener.  They all reach
+   id_hash_get () on these two hashes, which used to be created only once
+   http_init_part_two () had got past "if (!http_port) return 1", so on a
+   server started without an HTTP listener every one of them dereferenced NULL
+   and killed the process.  Creating the hashes is unconditional; only loading
+   their contents from the schema depends on HTTP being configured. */
+static void
+http_init_acl_and_cache_hashes (void)
+{
+  if (!http_acls)
+    http_acls = id_str_hash_create (101);
+  if (!http_url_cache)
+    http_url_cache = id_str_hash_create (101);
+}
+
+
 static void
 http_init_acl_and_cache (void)
 {
   /* INIT the general HTTP ACL */
-  http_acls = id_str_hash_create (101);
-  http_url_cache = id_str_hash_create (101);
+  http_init_acl_and_cache_hashes ();
   ddl_sel_for_effect ("select count(*) from DB.DBA.HTTP_ACL where "
       "http_acl_set (HA_LIST, HA_ORDER, HA_CLIENT_IP, HA_FLAG, HA_DEST_IP, HA_OBJECT, HA_RW, HA_RATE, HA_LIMIT)");
   ddl_sel_for_effect ("select count(*) from WS.WS.SYS_CACHEABLE where http_url_cache_set (CA_URI, CA_CHECK)");
@@ -11740,7 +11781,7 @@ bif_http_on_message (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   else if (ws && ws->ws_session)
     {
       /* We should mark the session so it will not be disconnected nor freed */
-      if (ws->ws_flushed)
+      if (1 == ws->ws_flushed)
 	sqlr_new_error ("42000", "HT000", "The client session is already flushed");
       mutex_enter (thread_mtx);
       ses = qi->qi_client->cli_ws->ws_session;
@@ -11794,7 +11835,7 @@ bif_http_keep_session (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   else if (ws)
     {
       /* We should mark the session so it will not be disconnected nor freed */
-      if (ws->ws_flushed)
+      if (1 == ws->ws_flushed)
         {
           *err_ret = srv_make_new_error ("42000", "HT000", "The client session is already flushed");
           goto err;
@@ -12293,6 +12334,10 @@ http_init_part_two (void)
   dk_session_t *nntp_listen = NULL;
   dk_session_t *ftp_listen = NULL;
 #endif
+  /* Before any early return: the ACL and URL-cache BIFs are reachable from SQL
+     on a server with no HTTP listener, and they dereference these hashes. */
+  http_init_acl_and_cache_hashes ();
+
   if (cluster_enable && cl_no_init)
     return 1;
 

@@ -67,6 +67,24 @@
 
 #include "strlike.h"
 
+
+/*
+ *  Default settings for jemalloc
+ *
+ *  Uses the default retain:true so jemalloc keeps unused address space
+ *  and only releases the physical pages, which avoids munmap() churn
+ *  and keeps the number of memory mappings low.
+ *
+ *  These settings can be overridden by the MALLOC_CONF environment
+ *  variable or by a /etc/malloc.conf symlink on BSD systems.
+ */
+const char *malloc_conf =
+    "background_thread:true"
+    ",dirty_decay_ms:4000"
+    ",muzzy_decay_ms:0"
+    ",narenas:16";
+
+
 int mode_pass_change;
 
 int in_srv_global_init = 0;
@@ -640,6 +658,10 @@ client_connection_free (client_connection_t * cli)
   id_hash_free (cli->cli_statements);
   id_hash_free (cli->cli_cursors);
   cli_clear_globals (cli);
+  /* Anything the graph module scoped to this session goes with it.  See
+   * graph_session_drop_set() in ltrx.h. */
+  if (graph_session_drop)
+    graph_session_drop (cli);
   mutex_free (cli->cli_mtx);
 #ifdef PLDBG
   if (cli->cli_pldbg) /* if it's debugged session */

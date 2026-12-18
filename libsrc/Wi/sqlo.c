@@ -134,6 +134,31 @@ sqlo_ot_effective_prefix (op_table_t * ot)
 }
 
 
+/*
+ *  Check SELECT access for a column.
+ *
+ *  Returns 0 if access is granted.
+ *  Returns 1 if access is denied:
+ *    - If generate is 1, raises a SQL error (42000/SQ033)
+ *    - If generate is 0, caller should treat as "column not found" and fail quietly
+ */
+static int
+sco_check_col_access (sql_scope_t *sco, op_table_t *ot, dbe_column_t *col, int generate)
+{
+  if (ot && ot->ot_table && IS_BOX_POINTER (col) &&
+      !sec_tb_check (ot->ot_table, ot->ot_g_id, ot->ot_u_id, GR_SELECT)
+      && !sec_col_check (col, ot->ot_g_id, ot->ot_u_id, GR_SELECT))
+    {
+      if (generate)
+	sqlc_new_error (sco->sco_so->so_sc->sc_cc, "42000", "SQ033",
+	    "SELECT access denied for column %s of table %s, user ID %lu",
+	    col->col_name, ot->ot_table->tb_name, ot->ot_u_id);
+      return 1;
+    }
+  return 0;
+}
+
+
 op_table_t *
 sco_is_defd (sql_scope_t * sco, ST * col_ref, int mode, int generate)
 {
@@ -142,30 +167,36 @@ sco_is_defd (sql_scope_t * sco, ST * col_ref, int mode, int generate)
   int n_found = 0;
   DO_SET (op_table_t *, ot, &sco->sco_tables)
     {
-      if (SCO_UNQUALIFIED == mode
-	  && NULL != (col = ot_is_defd (ot, col_ref)))
+      if (SCO_UNQUALIFIED == mode)
 	{
-	  if (!def_ot)
+	  dbe_column_t *this_col = ot_is_defd (ot, col_ref);
+	  /* only commit into col/def_ot together, else a later non-match clobbers col */
+	  if (NULL != this_col)
 	    {
-	      n_found++;
-	      def_ot = ot;
-	    }
-	  else
-	    {
-	      if (!def_ot->ot_prefix && !ot->ot_prefix)
+	      if (!def_ot)
 		{
 		  n_found++;
-		  goto next;
-		}
-	      if (!def_ot->ot_prefix && ot->ot_prefix)
-		goto next;
-	      if (def_ot->ot_prefix && !ot->ot_prefix)
-		{
-		  n_found = 1;
 		  def_ot = ot;
+		  col = this_col;
 		}
-	      if (def_ot->ot_prefix && ot->ot_prefix)
-		n_found++;
+	      else
+		{
+		  if (!def_ot->ot_prefix && !ot->ot_prefix)
+		    {
+		      n_found++;
+		      goto next;
+		    }
+		  if (!def_ot->ot_prefix && ot->ot_prefix)
+		    goto next;
+		  if (def_ot->ot_prefix && !ot->ot_prefix)
+		    {
+		      n_found = 1;
+		      def_ot = ot;
+		      col = this_col;
+		    }
+		  if (def_ot->ot_prefix && ot->ot_prefix)
+		    n_found++;
+		}
 	    }
 	}
       if (SCO_THIS_QUAL == mode
@@ -173,6 +204,8 @@ sco_is_defd (sql_scope_t * sco, ST * col_ref, int mode, int generate)
 	{
 	  if (NULL != (col = ot_is_defd (ot, col_ref)))
 	    {
+	      if (sco_check_col_access (sco, ot, col, generate))
+		return NULL;
 	      col_ref->_.col_ref.prefix = ot->ot_new_prefix;
 	      ot->ot_has_cols = 1;
 	      def_ot = ot;
@@ -185,21 +218,25 @@ sco_is_defd (sql_scope_t * sco, ST * col_ref, int mode, int generate)
 	  else
 	    return NULL;
 	}
-      if (SCO_ANY_QUAL == mode
-	  && NULL != (col = ot_is_defd (ot, col_ref)))
+      if (SCO_ANY_QUAL == mode)
 	{
-	  if (!def_ot)
+	  dbe_column_t *this_col = ot_is_defd (ot, col_ref);
+	  if (NULL != this_col)
 	    {
-	      def_ot = ot;
-	      n_found = 1;
-	    }
-	  else
-	    {
-	      if (generate)
-		sqlc_error (sco->sco_so->so_sc->sc_cc, "S0022",
-		    "Ambiguous col ref %s", col_ref->_.col_ref.name);
+	      if (!def_ot)
+		{
+		  def_ot = ot;
+		  col = this_col;
+		  n_found = 1;
+		}
 	      else
-		return NULL;
+		{
+		  if (generate)
+		    sqlc_error (sco->sco_so->so_sc->sc_cc, "S0022",
+			"Ambiguous col ref %s", col_ref->_.col_ref.name);
+		  else
+		    return NULL;
+		}
 	    }
 	}
     }
@@ -211,10 +248,12 @@ next: ;
 	  col_ref->_.col_ref.prefix);
       DO_SET (op_table_t *, ot, &sco->sco_tables)
 	{
+	  dbe_column_t *prefix_col;
 	  if (!ot->ot_prefix && ot->ot_table == prefix_table &&
-	      ot_is_defd (ot, col_ref))
+	      NULL != (prefix_col = ot_is_defd (ot, col_ref)))
 	    {
 	      def_ot = ot;
+	      col = prefix_col;
 	      n_found++;
 	    }
 	}
@@ -231,20 +270,13 @@ next: ;
     }
   if (def_ot)
     {
+      if (sco_check_col_access (sco, def_ot, col, generate))
+	return NULL;
       col_ref->_.col_ref.prefix = def_ot->ot_new_prefix;
       def_ot->ot_has_cols = 1;
     }
 ok:
-  if (def_ot && def_ot->ot_table && IS_BOX_POINTER (col) &&
-      !sec_tb_check (def_ot->ot_table, def_ot->ot_g_id, def_ot->ot_u_id, GR_SELECT)
-      && !sec_col_check (col, def_ot->ot_g_id, def_ot->ot_u_id, GR_SELECT))
-    {
-      if (generate)
-	sqlc_new_error (sco->sco_so->so_sc->sc_cc, "42000", "SQ033", "SELECT access denied for column %s of table %s, user ID %lu",
-	    col->col_name, def_ot->ot_table->tb_name, def_ot->ot_u_id );
-      else
-	return NULL;
-    }
+  /* access already checked wherever def_ot was assigned above */
   return def_ot;
 }
 
@@ -841,6 +873,9 @@ sqlo_with_decl (sqlo_t * so,  ST * tree)
 }
 
 
+static int sqlo_select_ref_score (ST *tree);
+static void sqlo_implied_columns_of_join_cond (sqlo_t *so, ST *tree, int add_score);
+
 void
 sqlo_add_table_ref (sqlo_t * so, ST ** tree_ret, dk_set_t *res)
 {
@@ -994,6 +1029,9 @@ sqlo_add_table_ref (sqlo_t * so, ST ** tree_ret, dk_set_t *res)
 	sqlo_add_table_ref (so, &tree->_.join.right, is_jtc ? &res_jt : res);
 	right_ot = (op_table_t *) so->so_tables->data;
 	sqlo_natural_join_cond (so, left_ot, right_ot, tree);
+	/* also the where of a dt inlined into a left outer join */
+	sqlo_implied_columns_of_join_cond (so, tree->_.join.cond,
+	    sqlo_select_ref_score (so->so_this_dt ? so->so_this_dt->ot_dt : NULL));
 	sqlo_scope (so, &(tree->_.join.cond));
 	/* can be that the right subtree in a ij ends with oj in which case the right ot will be flagged outer. The cond in this case goes to to the top where, i.e. res, not to the join cond of the outer (optional) ot */
 if (J_INNER == tree->_.join.type && right_ot->ot_is_outer)
@@ -1196,6 +1234,8 @@ sqlo_dt_has_vcol_tables (sqlo_t *so, op_table_t *dot)
 	{
 	  if (nc_strstr ((dtp_t*)"score", (dtp_t*)vc->vc_tree->_.col_ref.name))
 	    continue;
+	  if (ot->ot_vec_rdf_key && (!stricmp (vc->vc_tree->_.col_ref.name, "SIMILARITY") || !stricmp (vc->vc_tree->_.col_ref.name, "DISTANCE")))
+	    continue;
 	  if (box_is_subtree ((caddr_t) dot->ot_dt->_.select_stmt.selection, (caddr_t) vc->vc_tree))
 	    return 1;
 	}
@@ -1235,16 +1275,62 @@ sqlo_join_exp_inlineable (ST * exp)
 }
 
 
+static const char *sqlo_null_passing_bifs[] = { "__ro2sq", "__id2i", "__id2in", "iri_to_id", NULL };
+
+static int
+sqlo_exp_null_strict (ST * exp)
+{
+  /* true if exp is null whenever all its columns are null; unknown is false */
+  int inx;
+  while (ST_P (exp, BOP_AS))
+    exp = exp->_.as_exp.left;
+  if (DV_DB_NULL == DV_TYPE_OF (exp))
+    return 1;
+  if (ST_COLUMN (exp, COL_DOTTED))
+    return 1;
+  if (ST_P (exp, BOP_PLUS) || ST_P (exp, BOP_MINUS) || ST_P (exp, BOP_TIMES) || ST_P (exp, BOP_DIV) || ST_P (exp, BOP_MOD))
+    return sqlo_exp_null_strict (exp->_.bin_exp.left) || sqlo_exp_null_strict (exp->_.bin_exp.right);
+  if (ST_P (exp, COALESCE_EXP))
+    {
+      DO_BOX (ST *, arg, inx, exp->_.comma_exp.exps)
+	{
+	  if (!sqlo_exp_null_strict (arg))
+	    return 0;
+	}
+      END_DO_BOX;
+      return 1;
+    }
+  if (ST_P (exp, SIMPLE_CASE) || ST_P (exp, SEARCHED_CASE))
+    {
+      ST **exps = exp->_.comma_exp.exps;
+      for (inx = ST_P (exp, SIMPLE_CASE) ? 2 : 1; inx < BOX_ELEMENTS_INT (exps); inx += 2)
+	{
+	  if (!sqlo_exp_null_strict (exps[inx]))
+	    return 0;
+	}
+      return 1;
+    }
+  if (ST_P (exp, CALL_STMT) && DV_ARRAY_OF_POINTER != DV_TYPE_OF (exp->_.call.name) && BOX_ELEMENTS_0 (exp->_.call.params) >= 1)
+    {
+      const char **bif;
+      for (bif = sqlo_null_passing_bifs; *bif; bif++)
+	if (!stricmp (exp->_.call.name, *bif))
+	  return sqlo_exp_null_strict (exp->_.call.params[0]);
+    }
+  return 0;
+}
+
+
 int
 sqlo_oj_has_const (ST * tree)
 {
-  /* if a rhs of left oj is a select with constant exps, this cannot be inlined because the constant must be a variable in order to be null. */ 
+  /* if a rhs of left oj is a select with exps that are constant or can be non-null on the no-match row, it cannot be inlined: they must be variables in order to be null */
   int inx;
   if (!ST_P (tree, SELECT_STMT))
     return 0;
   DO_BOX (ST *, exp, inx, tree->_.select_stmt.selection)
     {
-      if (!sqlo_has_node (exp, COL_DOTTED))
+      if (!sqlo_has_node (exp, COL_DOTTED) || !sqlo_exp_null_strict (exp))
 	return 1;
     }
   END_DO_BOX;
@@ -1513,6 +1599,7 @@ sqlo_spec_predicate_name (ptrlong pred_type)
     case 'p': return "xpath_contains";
     case 'q': return "xquery_contains";
     case 'x': return "xcontains";
+    case 'v': return "knnSimilar";
     }
   return "special predicate (e.g. xcontains)";
 }
@@ -1584,6 +1671,24 @@ sqlo_check_ft_offband (sqlo_t * so, op_table_t * ot, ST ** args, char type)
 	  inx++;
 	  continue;
 	}
+      if (0 == stricmp ((char *)arg, "distance"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1 || !ST_COLUMN (args[inx + 1], COL_DOTTED))
+	    sqlc_error (sc->sc_cc, "37000",
+		"The DISTANCE argument of %s must reference a column", (char *)arg, sqlo_spec_predicate_name (type));
+	  ot->ot_text_distance = sqlo_virtual_col_crr (so, ot, args[inx + 1]->_.col_ref.name, DV_LONG_INT, 1);
+	  inx++;
+	  continue;
+	}
+      if (0 == stricmp ((char *)arg, "similarity"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1 || !ST_COLUMN (args[inx + 1], COL_DOTTED))
+	    sqlc_error (sc->sc_cc, "37000",
+		"The SIMILARITY argument of %s must reference a column", (char *)arg, sqlo_spec_predicate_name (type));
+	  ot->ot_text_similarity = sqlo_virtual_col_crr (so, ot, args[inx + 1]->_.col_ref.name, DV_DOUBLE_FLOAT, 1);
+	  inx++;
+	  continue;
+	}
       if (0 == stricmp ((char *)arg, "attr_ranges"))
 	{
 	  if (BOX_ELEMENTS (args) <= inx + 1 || !ST_COLUMN (args[inx + 1], COL_DOTTED))
@@ -1625,13 +1730,65 @@ sqlo_check_ft_offband (sqlo_t * so, op_table_t * ot, ST ** args, char type)
 	  inx++;
 	  continue;
 	}
+      if (0 == stricmp ((char *) arg, "fuzzy"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1)
+	    sqlc_error (sc->sc_cc, "37000", "contains FUZZY option must have an argument");
+	  ot->ot_text_fuzzy_algo = args[inx + 1];
+	  inx++;
+	  continue;
+	}
+      if (0 == stricmp ((char *) arg, "fuzzy_threshold"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1)
+	    sqlc_error (sc->sc_cc, "37000", "contains FUZZY_THRESHOLD option must have an argument");
+	  ot->ot_text_fuzzy_threshold = args[inx + 1];
+	  inx++;
+	  continue;
+	}
+      if (0 == stricmp ((char *) arg, "fuzzy_n"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1)
+	    sqlc_error (sc->sc_cc, "37000", "contains FUZZY_N option must have an argument");
+	  ot->ot_text_fuzzy_n = args[inx + 1];
+	  inx++;
+	  continue;
+	}
+      if (0 == stricmp ((char *) arg, "fuzzy_prefix"))
+	{
+	  if (BOX_ELEMENTS (args) <= inx + 1)
+	    sqlc_error (sc->sc_cc, "37000", "contains FUZZY_PREFIX option must have an argument");
+	  ot->ot_text_fuzzy_prefix = args[inx + 1];
+	  inx++;
+	  continue;
+	}
       if (inx >= surely_option_idx)
 	{
 	  sqlc_error (sc->sc_cc, "37000",
-	      "Argument %d of %s is '%.300s', not a keyword from list OFFBAND, DESCENDING, RANGES, MAIN_RANGES, ATTR_RANGES, SCORE, SCORE_LIMIT, EXT_FTI, GEO, GEO_RDF, PRECISION",
+	      "Argument %d of %s is '%.300s', not a keyword from list OFFBAND, DESCENDING, RANGES, MAIN_RANGES, ATTR_RANGES, SCORE, SCORE_LIMIT, DISTANCE, SIMILARITY, EXT_FTI, GEO, GEO_RDF, PRECISION, FUZZY, FUZZY_THRESHOLD, FUZZY_N, FUZZY_PREFIX",
 	      inx + 1, sqlo_spec_predicate_name (type), arg);
 	}
     }
+  /* Post-parse validation: DISTANCE is only valid with FUZZY 'levenshtein'. */
+  if (ot->ot_text_distance && ot->ot_text_fuzzy_algo)
+    {
+      caddr_t algo = NULL;
+      ST *algo_st = ot->ot_text_fuzzy_algo;
+      if (ST_P (algo_st, QUOTE) && DV_STRING == DV_TYPE_OF (algo_st->_.op.arg_1))
+	algo = algo_st->_.op.arg_1;
+      else if (DV_STRING == DV_TYPE_OF (algo_st))
+	algo = (caddr_t) algo_st;
+      if (algo && 0 != stricmp (algo, "levenshtein"))
+	sqlc_error (sc->sc_cc, "37000",
+	    "DISTANCE option is only valid with FUZZY 'levenshtein'; "
+	    "use SIMILARITY for '%.100s'", algo);
+    }
+  if (ot->ot_text_distance && !ot->ot_text_fuzzy_algo)
+    sqlc_error (sc->sc_cc, "37000",
+	"DISTANCE option requires a FUZZY 'levenshtein' option");
+  if (ot->ot_text_similarity && !ot->ot_text_fuzzy_algo)
+    sqlc_error (sc->sc_cc, "37000",
+	"SIMILARITY option requires a FUZZY option");
   if (off)
     ot->ot_text_offband = (op_virt_col_t **) list_to_array (off);
 }
@@ -1677,7 +1834,10 @@ sqlo_select_ref_score (ST *tree)
     return 0;
   if (ST_COLUMN ((tree), COL_DOTTED))
     {
-      if (tree->_.col_ref.name != STAR && !CASEMODESTRCMP ("SCORE", (tree)->_.col_ref.name))
+      if (tree->_.col_ref.name != STAR &&
+	  (!CASEMODESTRCMP ("SCORE", (tree)->_.col_ref.name) ||
+	   !CASEMODESTRCMP ("DISTANCE", (tree)->_.col_ref.name) ||
+	   !CASEMODESTRCMP ("SIMILARITY", (tree)->_.col_ref.name)))
 	return 1;
     }
   else
@@ -1692,6 +1852,196 @@ sqlo_select_ref_score (ST *tree)
     }
   return 0;
 }
+
+
+static int
+sqlo_select_ref_vec_name (ST *tree, const char *name)
+{
+  if (!tree || DV_TYPE_OF (tree) != DV_ARRAY_OF_POINTER)
+    return 0;
+  if (ST_COLUMN ((tree), COL_DOTTED))
+    {
+      if (tree->_.col_ref.name != STAR && !CASEMODESTRCMP (name, (tree)->_.col_ref.name))
+	return 1;
+    }
+  else
+    {
+      int inx;
+      _DO_BOX (inx, (ST **) (tree))
+	{
+	  if (sqlo_select_ref_vec_name (((ST **)tree)[inx], name))
+	    return 1;
+	}
+      END_DO_BOX;
+    }
+  return 0;
+}
+
+
+/* Mirrors sqlo_implied_columns_of_contains's role for CONTAINS/SCORE, for
+ * X_SIMILAR/SIMILARITY,DISTANCE: pre-creates the virtual columns before the
+ * WHERE clause or SELECT list are scope-resolved, so a bare SIMILARITY or
+ * DISTANCE column reference in the SELECT list finds a real column instead
+ * of failing with "No column SIMILARITY" -- scope resolution happens well
+ * before sqlg_vvec_search_node's codegen, which is where the rest of the
+ * X_SIMILAR-to-leading-ANN machinery (sqlo_rewrite_x_similar_call in
+ * sqldf.c) otherwise creates these lazily.  Unlike
+ * sqlo_implied_columns_of_contains, this walks generically (like
+ * sqlo_select_ref_score above) rather than only through top-level BOP_AND:
+ * X_SIMILAR is always used wrapped in a comparison (X_SIMILAR(col, q) > 0.5),
+ * never bare the way CONTAINS is, so restricting to BOP_AND's specific
+ * _.bin_exp shape isn't enough on its own.
+ *
+ * If X_SIMILAR's column doesn't resolve to exactly one vector index here,
+ * this silently does nothing -- sqlo_rewrite_x_similar_call raises the real,
+ * precise error for that later, when it processes the call for real; this
+ * pass only needs to *try* to get the naming right early, not enforce
+ * correctness. */
+static int
+sqlo_implied_columns_of_x_similar (sqlo_t *so, ST *tree, int want_similarity, int want_distance)
+{
+  if (!tree || DV_TYPE_OF (tree) != DV_ARRAY_OF_POINTER)
+    return 0;
+  if (ST_P (tree, CALL_STMT) && DV_ARRAY_OF_POINTER != DV_TYPE_OF (tree->_.call.name)
+      && 0 == stricmp ((char *) tree->_.call.name, "X_SIMILAR"))
+    {
+      ST **args = tree->_.call.params;
+      op_table_t *ot;
+      dbe_key_t *chosen_key = NULL;
+      int source_matches = 0;
+      if (BOX_ELEMENTS_0 (args) < 2 || !ST_COLUMN (args[0], COL_DOTTED) || STAR == args[0]->_.col_ref.name)
+	return 1;
+      /* X_SIMILAR's column argument is very often unqualified (bare
+	 "content", not "t.content"), unlike CONTAINS' own resolution needs
+	 to handle the same either way -- sco_is_defd (not sqlo_cname_ot_1,
+	 which only resolves a qualifier/alias name) is what
+	 sqlo_implied_columns_of_contains uses for exactly this, searching
+	 all in-scope tables for a matching real column when there's no
+	 prefix. */
+      ot = sco_is_defd (so->so_scope, args[0],
+	  args[0]->_.col_ref.prefix ? SCO_THIS_QUAL : SCO_UNQUALIFIED, 1);
+      if (!ot || !ot->ot_table)
+	return 1;
+      /* sco_is_defd leaves the tree only partially resolved; normalize the
+	 prefix to the table's canonical internal one, same as
+	 sqlo_implied_columns_of_contains does right after its own
+	 sco_is_defd call, unconditionally, regardless of whether the
+	 X_SIMILAR-specific matching below succeeds. */
+      args[0]->_.col_ref.prefix = ot->ot_prefix;
+      DO_SET (dbe_key_t *, key, &ot->ot_table->tb_keys)
+	{
+	  const char *pk_name = NULL;
+	  int key_metric = 0;
+	  if (!vvec_key_source_match (key, args[0]->_.col_ref.name, &pk_name, &key_metric))
+	    continue;
+	  source_matches++;
+	  if (!chosen_key)
+	    chosen_key = key;
+	}
+      END_DO_SET ();
+      if (1 != source_matches || !chosen_key)
+	return 1;
+      if (want_similarity && !ot->ot_vec_similarity)
+	ot->ot_vec_similarity = sqlo_virtual_col_crr (so, ot, "SIMILARITY", DV_SINGLE_FLOAT, 1);
+      if (want_distance && !ot->ot_vec_distance)
+	ot->ot_vec_distance = sqlo_virtual_col_crr (so, ot, "DISTANCE", DV_SINGLE_FLOAT, 1);
+      return 1;
+    }
+  {
+    int inx, any = 0;
+    _DO_BOX (inx, (ST **) tree)
+      {
+	if (sqlo_implied_columns_of_x_similar (so, ((ST **) tree)[inx], want_similarity, want_distance))
+	  any = 1;
+      }
+    END_DO_BOX;
+    return any;
+  }
+}
+
+/* knnSimilar (O, text [, index] [, k]): the index name and k among its arguments.  Read from the
+   call wherever needed rather than kept on the op_table_t, which a plan may copy without them. */
+void
+sqlo_knn_similar_args (ST ** args, caddr_t * inx_name_ret, ST ** k_ret)
+{
+  int n_args = BOX_ELEMENTS (args);
+  *inx_name_ret = NULL;
+  *k_ret = NULL;
+  if (n_args > 2)
+    {
+      if (DV_STRINGP (args[2]))
+	*inx_name_ret = (caddr_t) args[2];
+      else
+	*k_ret = args[2];
+      if (n_args > 3 && !*k_ret)
+	*k_ret = args[3];
+    }
+}
+
+
+/* The vector index knnSimilar (O, ...) searches, or a compile error. */
+dbe_key_t *
+sqlo_knn_similar_key (sqlo_t *so, ST **args)
+{
+  int n_keys = 0;
+  caddr_t inx_name;
+  ST * k;
+  dbe_key_t * key;
+  sqlo_knn_similar_args (args, &inx_name, &k);
+  key = vvec_rdf_obj_search_key (inx_name, &n_keys);
+  if (!key)
+    {
+      if (inx_name)
+	sqlc_new_error (so->so_sc->sc_cc, "42S12", "VEC95", "No vector index %.200s on DB.DBA.RDF_OBJ.", inx_name);
+      if (!n_keys)
+	sqlc_new_error (so->so_sc->sc_cc, "42S12", "VEC95",
+	    "No vector index on DB.DBA.RDF_OBJ for knnSimilar; create one with DB.DBA.RDF_OBJ_VEC_INDEX_CREATE.");
+      sqlc_new_error (so->so_sc->sc_cc, "42000", "VEC96",
+	  "%d vector indexes on DB.DBA.RDF_OBJ; name one: knnSimilar (O, text, '<index>').", n_keys);
+    }
+  return key;
+}
+
+
+/* knnSimilar (O, text [, index] [, k]) over RDF_QUAD: planned as a text predicate on O,
+   with a vector search on an RDF_OBJ vector index in place of the text node. */
+static void
+sqlo_implied_columns_of_knn_similar (sqlo_t *so, op_table_t *ot, ST **args)
+{
+  int n_args = BOX_ELEMENTS (args);
+  if (!tb_is_rdf_quad (ot->ot_table) || stricmp (args[0]->_.col_ref.name, "O"))
+    sqlc_new_error (so->so_sc->sc_cc, "37000", "VEC94", "knnSimilar applies to the O column of DB.DBA.RDF_QUAD.");
+  if (!tb_text_key (ot->ot_table))
+    sqlc_new_error (so->so_sc->sc_cc, "37000", "VEC94", "%s has no index registered on O in SYS_VT_INDEX.", ot->ot_table->tb_name);
+  if (n_args > 4 || (4 == n_args && !DV_STRINGP (args[2])))
+    sqlc_new_error (so->so_sc->sc_cc, "37000", "VEC94", "knnSimilar takes (O, text [, index name] [, k]).");
+  ot->ot_vec_rdf_key = sqlo_knn_similar_key (so, args);
+  if (!ot->ot_vec_similarity)
+    ot->ot_vec_similarity = sqlo_virtual_col_crr (so, ot, "SIMILARITY", DV_SINGLE_FLOAT, 1);
+  if (!ot->ot_vec_distance)
+    ot->ot_vec_distance = sqlo_virtual_col_crr (so, ot, "DISTANCE", DV_SINGLE_FLOAT, 1);
+}
+
+
+int sqlo_implied_columns_of_contains (sqlo_t *so, ST *tree, int add_score);
+
+/* Several knnSimilar on different aliases may be ANDed; each needs its key and columns,
+   where only the first contains of a condition is taken. */
+static void
+sqlo_implied_columns_of_knn_rest (sqlo_t *so, ST *tree, int add_score)
+{
+  int ct = 0;
+  if (DV_TYPE_OF (tree) != DV_ARRAY_OF_POINTER)
+    return;
+  if (sqlc_contains_args (tree, &ct) && 'v' == ct)
+    sqlo_implied_columns_of_contains (so, tree, add_score);
+  else if (ST_P (tree, BOP_AND))
+    {
+      sqlo_implied_columns_of_knn_rest (so, tree->_.bin_exp.left, add_score);
+      sqlo_implied_columns_of_knn_rest (so, tree->_.bin_exp.right, add_score);
+    }
+}
+
 
 int
 sqlo_implied_columns_of_contains (sqlo_t *so, ST *tree, int add_score)
@@ -1751,6 +2101,9 @@ sqlo_implied_columns_of_contains (sqlo_t *so, ST *tree, int add_score)
 	    }
 	  break;
 	}
+	case 'v':
+	  sqlo_implied_columns_of_knn_similar (so, ot, args);
+	  break;
 	case 'p': case 'q':
 	  sqlo_xpath_col (so, ot, args, 2, ctype);
 	  if (BOX_ELEMENTS(args) > 3)
@@ -1765,11 +2118,28 @@ sqlo_implied_columns_of_contains (sqlo_t *so, ST *tree, int add_score)
     {
       if (!sqlo_implied_columns_of_contains (so, tree->_.bin_exp.left, add_score))
 	return sqlo_implied_columns_of_contains (so, tree->_.bin_exp.right, add_score);
-      else
-	return 1;
+      sqlo_implied_columns_of_knn_rest (so, tree->_.bin_exp.right, add_score);
+      return 1;
     }
   else
     return 0;
+}
+
+
+/* virtual cols of each contains (), knnSimilar etc. ANDed in an ON condition, as for a WHERE */
+static void
+sqlo_implied_columns_of_join_cond (sqlo_t *so, ST *tree, int add_score)
+{
+  int ct = 0;
+  if (DV_TYPE_OF (tree) != DV_ARRAY_OF_POINTER)
+    return;
+  if (sqlc_contains_args (tree, &ct))
+    sqlo_implied_columns_of_contains (so, tree, add_score);
+  else if (ST_P (tree, BOP_AND))
+    {
+      sqlo_implied_columns_of_join_cond (so, tree->_.bin_exp.left, add_score);
+      sqlo_implied_columns_of_join_cond (so, tree->_.bin_exp.right, add_score);
+    }
 }
 
 void
@@ -1832,6 +2202,32 @@ sqlo_jt_dt_get_ft_conds (sqlo_t *so, ST **cond, ST *tref)
 }
 
 
+int sqlo_join_reffed_outside (ST *tree, ST *stop_at, char *prefix, char *name);
+
+static void
+sqlo_jt_virtual_cols (sqlo_t *so, ST *tree, ST *jt, ST *select_stmt, dk_set_t *res)
+{
+  /* the virtual cols, e.g. a text SCORE, of the tables of the joined table jt that select_stmt references outside of jt */
+  while (ST_P (tree, TABLE_REF))
+    tree = tree->_.table_ref.table;
+  if (ST_P (tree, JOINED_TABLE))
+    {
+      sqlo_jt_virtual_cols (so, tree->_.join.left, jt, select_stmt, res);
+      sqlo_jt_virtual_cols (so, tree->_.join.right, jt, select_stmt, res);
+    }
+  else if (ST_P (tree, TABLE_DOTTED))
+    {
+      op_table_t *ot = sqlo_cname_ot (so, tree->_.table.prefix);
+      DO_SET (op_virt_col_t *, vc, &ot->ot_virtual_cols)
+	{
+	  if (sqlo_join_reffed_outside (select_stmt, jt, vc->vc_tree->_.col_ref.prefix, vc->vc_tree->_.col_ref.name))
+	    t_set_push (res, t_box_copy_tree ((caddr_t) vc->vc_tree));
+	}
+      END_DO_SET ();
+    }
+}
+
+
 int
 sqlo_jt_dt_wrap (sqlo_t *so, ST **jptr, ST *select_stmt, int was_top, int replace_col_refs)
 {
@@ -1851,6 +2247,14 @@ sqlo_jt_dt_wrap (sqlo_t *so, ST **jptr, ST *select_stmt, int was_top, int replac
       if (sqlo_print_debug_output)
 	sqlo_box_print (jtm_prefix);
       sel = sqlp_stars ((ST **) t_list(1, t_list (3, COL_DOTTED, NULL, STAR)), (ST **) t_list (1, *jptr));
+      if (replace_col_refs)
+	{
+	  /* the star has the real cols; a virtual col the enclosing statement reads must be selected too or its references cannot be replaced */
+	  dk_set_t vcs = NULL;
+	  sqlo_jt_virtual_cols (so, *jptr, *jptr, select_stmt, &vcs);
+	  if (vcs)
+	    sel = (ST **) t_box_conc ((caddr_t) sel, (caddr_t) t_list_to_array (dk_set_nreverse (vcs)));
+	}
       texp = t_listst (9, TABLE_EXP,
 	  t_list (1,
 	    *jptr),
@@ -2063,20 +2467,22 @@ sqlo_expand_jts (sqlo_t *so, ST **ptree, ST *select_stmt, int was_top)
 }
 
 int
-sqlo_join_reffed_outside (ST *tree, ST *stop_at, char *prefix)
+sqlo_join_reffed_outside (ST *tree, ST *stop_at, char *prefix, char *name)
 {
+  /* a ref of prefix's col name, any col if name is NULL, outside stop_at */
   if (!IS_BOX_POINTER (tree) || tree == stop_at)
     return 0;
   else if (DV_TYPE_OF (tree) == DV_ARRAY_OF_POINTER)
     {
-      if (ST_COLUMN (tree, COL_DOTTED) && box_equal (prefix, tree->_.col_ref.prefix))
+      if (ST_COLUMN (tree, COL_DOTTED) && box_equal (prefix, tree->_.col_ref.prefix)
+	  && (!name || (STAR != tree->_.col_ref.name && !CASEMODESTRCMP (tree->_.col_ref.name, name))))
 	return 1;
       else
 	{
 	  int inx = 0;
 	  DO_BOX (ST *, elt, inx, ((ST **)tree))
 	    {
-	      if (sqlo_join_reffed_outside (elt, stop_at, prefix))
+	      if (sqlo_join_reffed_outside (elt, stop_at, prefix, name))
 		return 1;
 	    }
 	  END_DO_BOX;
@@ -2093,7 +2499,7 @@ sqlo_opt_value (caddr_t * opts, int opt)
   if (!opts)
     return NULL;
   len = BOX_ELEMENTS (opts);
-  for (inx = 0; inx < len; inx += 2)
+  for (inx = 0; inx < len - 1; inx += 2)
     {
       if ((ptrlong) opts[inx] == opt)
 	return (opts[inx + 1]);
@@ -2131,7 +2537,7 @@ sqlo_expand_distinct_joins (sqlo_t * so, ST *tree, op_table_t *sel_ot, dk_set_t 
 	    ot = sqlo_cname_ot (so, rtb->_.table.prefix);
 	  else if (ST_P (rtb, DERIVED_TABLE))
 	    ot = sqlo_find_dt (so, rtb->_.table_ref.table);
-	  if (ot && !sqlo_join_reffed_outside (tree, (*tbp)->_.join.cond, ot->ot_new_prefix))
+	  if (ot && !sqlo_join_reffed_outside (tree, (*tbp)->_.join.cond, ot->ot_new_prefix, NULL))
 	    {
 	      if (sqlo_print_debug_output)
 		{
@@ -2648,6 +3054,81 @@ sqlo_identity_self_join (sqlo_t *so, ST ** ptree)
   END_DO_BOX;
 }
 
+static int
+sqlo_is_rdf_sqlval_exp (sqlo_t * so, ST * exp)
+{
+  /* __ro2sq () of an RDF term, directly or as a column of a dt */
+  int inx;
+  while (ST_P (exp, BOP_AS))
+    exp = exp->_.as_exp.left;
+  if (st_is_call (exp, "__ro2sq", 1) || st_is_call (exp, "__rdf_sqlval_of_obj", 1))
+    return 1;
+  if (ST_COLUMN (exp, COL_DOTTED) && exp->_.col_ref.prefix)
+    {
+      op_table_t * ot = sqlo_cname_ot_1 (so, exp->_.col_ref.prefix, 0);
+      ST * dt = ot ? ot->ot_dt : NULL;
+      if (!dt || !ST_P (dt, SELECT_STMT) || dt != sqlp_union_tree_select (dt))
+	return 0;
+      DO_BOX (ST *, as, inx, dt->_.select_stmt.selection)
+	{
+	  if (ST_P (as, BOP_AS) && 0 == CASEMODESTRCMP (as->_.as_exp.name, exp->_.col_ref.name))
+	    return sqlo_is_rdf_sqlval_exp (so, as->_.as_exp.left);
+	}
+      END_DO_BOX;
+    }
+  return 0;
+}
+
+
+static int
+sqlo_is_spec_col (ST ** specs, ST * exp)
+{
+  int inx;
+  DO_BOX (ST *, spec, inx, specs)
+    {
+      if (box_equal ((box_t) spec->_.o_spec.col, (box_t) exp))
+	return 1;
+    }
+  END_DO_BOX;
+  return 0;
+}
+
+
+static void
+sqlo_rdf_key_late_complete (sqlo_t * so, ST * tree)
+{
+  /* A GROUP BY or ORDER BY key that is an RDF term made SQL value by __ro2sq () is kept in the key by its RDF_OBJ id,
+     or by id and prefix, so a select col that is the key comes back as the id or the prefix.  Select it as
+     __ro2sq (key), computed from the key after the group or sort: an incomplete box is completed there. */
+  ST * texp = tree->_.select_stmt.table_exp;
+  ST ** gb = texp ? texp->_.table_exp.group_by : NULL;
+  ST ** oby = texp ? texp->_.table_exp.order_by : NULL;
+  int inx;
+  if (!gb && !oby)
+    return;
+  if (texp->_.table_exp.group_by_full && BOX_ELEMENTS (texp->_.table_exp.group_by_full) > 1)
+    return; /* grouping sets, rollup, cube: the select reads each key the way its grouping set has it */
+  DO_BOX (ST *, sel, inx, tree->_.select_stmt.selection)
+    {
+      ST ** place = (ST **) &tree->_.select_stmt.selection[inx];
+      while (ST_P (*place, BOP_AS))
+	place = &(*place)->_.as_exp.left;
+      if (!(gb && sqlo_is_spec_col (gb, *place)) && !(oby && sqlo_is_spec_col (oby, *place)))
+	continue;
+      if (!sqlo_is_rdf_sqlval_exp (so, *place))
+	continue;
+      if (ST_COLUMN (*place, COL_DOTTED) && place == (ST **) &tree->_.select_stmt.selection[inx])
+	{
+	  /* keep the name of an unaliased column */
+	  *place = t_listst (5, BOP_AS, t_listst (3, CALL_STMT, t_sqlp_box_id_upcase ("__ro2sq"), t_listst (1, *place)),
+	      NULL, t_box_copy ((*place)->_.col_ref.name), NULL);
+	  continue;
+	}
+      *place = t_listst (3, CALL_STMT, t_sqlp_box_id_upcase ("__ro2sq"), t_listst (1, *place));
+    }
+  END_DO_BOX;
+}
+
 /*
    We check all columns in gb are in select list, if so the distinct is redundant.
    The columns in gb can't be less than selection as in previous step for checking gb, missing columns are added in selection  
@@ -2682,6 +3163,66 @@ sqlo_distinct_redundant (ST * sel, ST * gb)
   return 1;
 }
 
+int32 enable_sparql_count_distinct_dt = 1; /* [Flags] enable_sparql_count_distinct_dt */
+
+/* SPARQL's SELECT COUNT (DISTINCT e) FROM RDF_QUAD ... becomes SELECT COUNT (dt.e) FROM (SELECT DISTINCT e FROM ...) dt: the distinct node is vectored, the distinct count is checked row by row */
+static void
+sqlo_count_distinct_to_dt (sqlo_t * so, ST * tree)
+{
+  ST *texp = tree->_.select_stmt.table_exp;
+  ST *sel, *fref, *inner, *new_texp;
+  caddr_t col_name, dt_name;
+  char tmp[20];
+  int inx;
+  if (!enable_sparql_count_distinct_dt)
+    return;
+  if (!texp || tree->_.select_stmt.target || 1 != BOX_ELEMENTS (tree->_.select_stmt.selection))
+    return;
+  if (!sqlo_opt_value (ST_OPT (texp, caddr_t *, _.table_exp.opts), OPT_SPARQL))
+    return;
+  _DO_BOX (inx, texp->_.table_exp.from)
+    {
+      ST *tref = texp->_.table_exp.from[inx];
+      dbe_table_t *tb;
+      if (!ST_P (tref, TABLE_REF) || !ST_P (tref->_.table_ref.table, TABLE_DOTTED))
+	return;
+      tb = sch_name_to_table (wi_inst.wi_schema, tref->_.table_ref.table->_.table.name);
+      if (!tb || !tb_is_rdf_quad (tb))
+	return;
+    }
+  END_DO_BOX;
+  if (IS_BOX_POINTER (tree->_.select_stmt.top) || tree->_.select_stmt.top)
+    return;
+  if (texp->_.table_exp.group_by || texp->_.table_exp.having
+      || (BOX_ELEMENTS (texp) > 8 && texp->_.table_exp.group_by_full))
+    return;
+  sel = (ST *) tree->_.select_stmt.selection[0];
+  fref = ST_P (sel, BOP_AS) ? sel->_.as_exp.left : sel;
+  if (!ST_P (fref, FUN_REF) || AMMSC_COUNT != fref->_.fn_ref.fn_code || !fref->_.fn_ref.all_distinct || !fref->_.fn_ref.fn_arg)
+    return;
+  /* only the IRI_ID columns: the distinct node counts some equal ANY values of O as different */
+  if (!ST_COLUMN (fref->_.fn_ref.fn_arg, COL_DOTTED))
+    return;
+  col_name = fref->_.fn_ref.fn_arg->_.col_ref.name;
+  if (strcmp (col_name, "G") && strcmp (col_name, "S") && strcmp (col_name, "P"))
+    return;
+  /* distinct subjects of all quads: 66M keys make the distinct node's hash slower than the hash area */
+  if (!texp->_.table_exp.where && !strcmp (col_name, "S"))
+    return;
+  snprintf (tmp, sizeof (tmp), "cd%d", so->so_name_ctr++);
+  dt_name = t_box_string (tmp);
+  col_name = t_box_string ("cd_val");
+  inner = (ST *) t_box_copy_tree ((caddr_t) tree);
+  inner->_.select_stmt.selection = (caddr_t *) t_list (1, t_list (5, BOP_AS, fref->_.fn_ref.fn_arg, NULL, col_name, NULL));
+  inner->_.select_stmt.top = (ST *) (ptrlong) 1;
+  new_texp = t_listst (9, TABLE_EXP, t_list (1, t_list (3, DERIVED_TABLE, sqlp_view_def (NULL, inner, 0), dt_name)),
+      NULL, NULL, NULL, NULL, (ptrlong) 0, t_box_copy_tree ((caddr_t) ST_OPT (texp, caddr_t *, _.table_exp.opts)), NULL);
+  tree->_.select_stmt.table_exp = new_texp;
+  fref->_.fn_ref.all_distinct = 0;
+  fref->_.fn_ref.fn_arg = t_listst (3, COL_DOTTED, dt_name, col_name);
+}
+
+
 void
 sqlo_select_scope (sqlo_t * so, ST ** ptree)
 {
@@ -2702,6 +3243,7 @@ sqlo_select_scope (sqlo_t * so, ST ** ptree)
   if (texp && sqlo_opt_value (ST_OPT (texp, caddr_t *, _.table_exp.opts), OPT_SPARQL))
     so->so_identity_joins = 1;
 
+  sqlo_count_distinct_to_dt (so, tree);
   so->so_this_dt = ot;
   sco->sco_so = so;
   sco->sco_super = so->so_scope;
@@ -2749,6 +3291,38 @@ sqlo_select_scope (sqlo_t * so, ST ** ptree)
 	}
       END_DO_BOX;
       sqlo_implied_columns_of_contains (so, texp->_.table_exp.where, sqlo_select_ref_score ((ST*) tree));
+      sqlo_implied_columns_of_x_similar (so, texp->_.table_exp.where,
+	  sqlo_select_ref_vec_name ((ST*) tree, "SIMILARITY"),
+	  sqlo_select_ref_vec_name ((ST*) tree, "DISTANCE"));
+      /* A bare DISTANCE or SIMILARITY in the select list is a fuzzy output only for a FUZZY contains whose table has no vector ones */
+      {
+	int has_dist = sqlo_select_ref_vec_name ((ST*) tree, "DISTANCE");
+	int has_sim = sqlo_select_ref_vec_name ((ST*) tree, "SIMILARITY");
+	if (has_dist || has_sim)
+	  {
+	    DO_SET (op_table_t *, ot, &so->so_scope->sco_tables)
+	      {
+		if (ot->ot_contains_exp && ot->ot_text_fuzzy_algo && !ot->ot_vec_distance && !ot->ot_vec_similarity)
+		  {
+		    if (has_dist && NULL == ot->ot_text_distance)
+		      {
+			caddr_t algo = NULL;
+			ST *algo_st = ot->ot_text_fuzzy_algo;
+			if (ST_P (algo_st, QUOTE) && DV_STRING == DV_TYPE_OF (algo_st->_.op.arg_1))
+			  algo = algo_st->_.op.arg_1;
+			else if (DV_STRING == DV_TYPE_OF (algo_st))
+			  algo = (caddr_t) algo_st;
+			if (!algo || !stricmp (algo, "levenshtein"))
+			  ot->ot_text_distance = sqlo_virtual_col_crr (so, ot, "DISTANCE", DV_LONG_INT, 1);
+		      }
+		    if (has_sim && NULL == ot->ot_text_similarity)
+		      ot->ot_text_similarity = sqlo_virtual_col_crr (so, ot, "SIMILARITY", DV_DOUBLE_FLOAT, 1);
+		    break;
+		  }
+	      }
+	    END_DO_SET ();
+	  }
+      }
       sqlo_scope (so, &(texp->_.table_exp.where));
       DO_SET (ST *, jc, &res)
 	{
@@ -2909,6 +3483,8 @@ sqlo_select_scope (sqlo_t * so, ST ** ptree)
       ((sql_tree_t *) ot->ot_fun_refs->data)->_.fn_ref.fn_code <= AMMSC_COUNTSUM)
     SEL_SET_DISTINCT (tree, 0)
 
+  if (texp && enable_ro2sq_late_complete)
+    sqlo_rdf_key_late_complete (so, tree);
   if (texp && texp->_.table_exp.where)
     texp->_.table_exp.where = sqlo_bop_expand_or_exp (so, texp->_.table_exp.where);
   so->so_scope = so->so_scope->sco_super;

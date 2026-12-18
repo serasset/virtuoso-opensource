@@ -2006,8 +2006,14 @@ sqlp_contains_opts (ST * tree)
 		  || 0 == stricmp (name, "attr_ranges")
 		  || 0 == stricmp (name, "score")
 		  || 0 == stricmp (name, "score_limit")
+		  || 0 == stricmp (name, "distance")
+		  || 0 == stricmp (name, "similarity")
 		  || 0 == stricmp (name, "end_id")
-		  || 0 == stricmp (name, "ext_fti") )
+		  || 0 == stricmp (name, "ext_fti")
+		  || 0 == stricmp (name, "fuzzy")
+		  || 0 == stricmp (name, "fuzzy_threshold")
+		  || 0 == stricmp (name, "fuzzy_n")
+		  || 0 == stricmp (name, "fuzzy_prefix") )
 		{
 /*		  dk_free_tree ((caddr_t) arg);*/
 		  tree->_.call.params[inx] = (ST *) t_box_string (name);
@@ -2402,6 +2408,24 @@ not_a_constant_pure: ;
     }
   sqlp_check_arg (funcall_tree);
   return funcall_tree;
+}
+
+
+void
+sqlp_new_serials (ST * tree)
+{
+  /* a copy with the same serials is box_equal, so a subquery in it would be merged with the original's placed dfes */
+  int inx;
+  if (DV_ARRAY_OF_POINTER != DV_TYPE_OF (tree))
+    return;
+  if (BIN_EXP_P (tree) && !IS_ARITM_BOP (tree->type) && !ST_P (tree, BOP_AS)
+      && sizeof (sql_tree_t) == box_length (tree)) /* made by BIN_OP, not a list starting with a literal */
+    tree->_.bin_exp.serial = t_box_num (sqlp_bin_op_serial++);
+  DO_BOX (ST *, elt, inx, (ST **) tree)
+    {
+      sqlp_new_serials (elt);
+    }
+  END_DO_BOX;
 }
 
 

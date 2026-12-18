@@ -48,7 +48,7 @@ noinst_LTLIBRARIES = libwi.la libwic.la # $(IODBC_LIBS)
 noinst_HEADERS = \
 	2pc_client.h 2pc.h arith.h bif_text.h bif_xper.h blobio.h CLI.h \
 	crsr.h date.h datesupp.h eqlcomp.h hosting.h http_client.h http.h \
-	iodbcinst.h ksrvext.h ksrvextphp.h lisprdr.h list2.h log.h ltrx.h \
+	iodbcinst.h ksrvext.h lisprdr.h list2.h log.h ltrx.h \
 	map_schema.h msdtc.h mts_client.h mts_com.h mts.h multibyte.h \
 	numeric.h odbcinc.h pldebug.h rdfinf.h rdf_core.h recovery.h remote.h \
 	rendezvous.h repl.h replsr.h schspace.h security.h shuric.h \
@@ -62,7 +62,8 @@ noinst_HEADERS = \
 	xml.h xmlnode.h xmlres.h xmltree.h xpath.h xpathp.h xpathp_impl.h \
 	xpf.h xqf.h xslt_impl.h aqueue.h rdf_mapping_jso.h bitmap.h jso.h json.h \
 	json_p.h bif_audio_tags.h shcompo.h cluster.h extent.h uname_const_decl.h \
-	col.h simd.h vec.h mhash.h qncache.h sparqlwords.h clq.h geo.h monitor.h
+	col.h simd.h vec.h mhash.h qncache.h sparqlwords.h clq.h geo.h monitor.h \
+	fuzzy_algorithms.h
 
 
 
@@ -244,6 +245,8 @@ libwi_la_SOURCES = \
 	sql_code_ws.c \
 	sqlbif.c \
 	sqlbif2.c \
+	sqlbif_fuzzy.c \
+	fuzzy_algorithms.c \
 	sqlcomp.c \
 	sqlcomp2.c \
 	sqlcost.c \
@@ -283,13 +286,14 @@ libwi_la_SOURCES = \
 	trans.c \
 	update.c \
 	uuencode.c \
-	vec.c \
-	vechash.c \
-	vecins.c \
-	vecrdf.c \
-	vecsearch.c \
-	wirpc.c \
-	wiservic.c \
+		vec.c \
+		vechash.c \
+		vecins.c \
+		vecrdf.c \
+		vecsearch.c \
+		vvec.c \
+		wirpc.c \
+		wiservic.c \
 	xpathp.c \
 	xpscn.c \
 	$(C_FILES_SPARQL)
@@ -394,6 +398,8 @@ libwi_odbc_la_SOURCES = \
 	sql_code_ws.c \
 	sqlbif.c \
 	sqlbif2.c \
+	sqlbif_fuzzy.c \
+	fuzzy_algorithms.c \
 	sqlcomp.c \
 	sqlcomp2.c \
 	sqlcost.c \
@@ -457,6 +463,8 @@ libwi_la_SOURCES += \
 	bif_explain.c \
 	bif_file.c \
 	bif_geo.c \
+	bif_graph.c \
+	bif_graph_scope.c \
 	bif_phrasematch.c \
 	bif_smtp.c \
 	bif_soap.c \
@@ -542,6 +550,7 @@ libwi_base_la_cflags  += @ZLIB_INC@
 libwi_base_la_cflags  += -I$(srcdir)
 libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/langfunc
 libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/plugin
+libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/graph
 libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/Tidy
 libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/Xml.new
 libwi_base_la_cflags  += -I$(top_srcdir)/libsrc/odbcsdk/include
@@ -564,6 +573,7 @@ libwi_la_SOURCES += \
 
 libwi_la_CFLAGS  = $(libwi_base_la_cflags)
 libwi_la_LDLAGS  = -static
+libwi_la_LIBADD = $(top_builddir)/libsrc/graph/libgraph.la
 
 #KUBL_UNIV_FILES_ODBC
 libwi_odbc_la_SOURCES += \
@@ -621,7 +631,8 @@ SQL_FILES		= \
 	$(srcdir)/useraggr.sql \
 	$(srcdir)/vt_text.sql \
 	$(srcdir)/phrasematch.sql \
-	$(srcdir)/hosting.sql
+	$(srcdir)/hosting.sql \
+	$(srcdir)/graph_schema.sql
 
 SQL_FILES_1		= \
 	$(srcdir)/oledb.sql \
@@ -696,6 +707,8 @@ SQL_FILES_REPL		= \
 
 SQL_FILES_SPARQL	= \
 	$(srcdir)/ttlpv.sql \
+	$(srcdir)/sparql_vec_onnx.sql \
+	$(srcdir)/sparql_vec_index.sql \
 	$(srcdir)/sparql.sql \
 	$(srcdir)/sparql_io.sql \
 	$(srcdir)/sparql_ui.sql \
@@ -703,7 +716,22 @@ SQL_FILES_SPARQL	= \
 	$(srcdir)/rdf_sponge.sql \
 	$(srcdir)/rdf_schema_objects.sql \
 	$(srcdir)/rdf_void.sql \
-	$(srcdir)/rdflddir2.sql
+	$(srcdir)/rdflddir2.sql \
+	$(srcdir)/sparql_vec_index_view.sql \
+	$(srcdir)/gql_runtime.sql \
+	$(srcdir)/gql_pl.sql \
+	$(srcdir)/gql_lexer.sql \
+	$(srcdir)/gql_expr.sql \
+	$(srcdir)/gql_parser.sql \
+	$(srcdir)/gql_plan.sql \
+	$(srcdir)/gql_var_pass.sql \
+	$(srcdir)/gql_translate.sql \
+	$(srcdir)/gql_sparql_gen.sql \
+	$(srcdir)/gql_main.sql \
+	$(srcdir)/gql_stats.sql \
+	$(srcdir)/gql_endpoint.sql \
+	$(srcdir)/gql_bootstrap.sql \
+	$(srcdir)/gql_pg_ddl.sql
 
 SQL_FILES_SYS 		= \
 	$(srcdir)/users.sql
@@ -791,7 +819,9 @@ scn3.c: scn3.l sql3.c sqlwords.h Makefile.am
 scn3split.c: scn3.l sql3.c sqlwords.h Makefile.am
 	@$(GEN) $(LEX) -o scn3split.c -Pscn3splityy $(srcdir)/scn3.l
 
-$(top_srcdir)/binsrc/cached_resources/cached_resources.c:
+#  Always ask binsrc/cached_resources, which only replaces the file when its
+#  contents change, so an edited resource is picked up in the same build.
+$(top_srcdir)/binsrc/cached_resources/cached_resources.c:FORCE
 	@echo "* Generating cached_resources.c"
 	@cd $(top_srcdir)/binsrc/cached_resources && $(MAKE)
 

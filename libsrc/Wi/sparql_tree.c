@@ -2898,6 +2898,8 @@ sparp_rvr_loose (sparp_t *sparp, rdf_val_range_t *dest, rdf_val_range_t *addon, 
   changeable_flags &= ((ptrlong)(SPART_VARR__ALL)) &
     ~(SPART_VARR_EXPORTED | SPART_VARR_GLOBAL | SPART_VARR_EXTERNAL);
   new_restr = dest->rvrRestrictions & (addon->rvrRestrictions | ~changeable_flags);
+  /* "may be a triple term": one branch is enough */
+  new_restr |= (dest->rvrRestrictions | addon->rvrRestrictions) & SPART_VARR_IS_TRIPLE_TERM;
   if (dest->rvrDatatype != addon->rvrDatatype)
     {
       ccaddr_t union_dt = sparp_smallest_union_superdatatype (sparp, dest->rvrDatatype, addon->rvrDatatype);
@@ -3198,7 +3200,11 @@ sparp_tree_full_clone_int (sparp_t *sparp, SPART *orig, SPART *parent_gp)
           sparp_equiv_t *cloned_eq;
           int var_pos;
           if (eq->e_cloning_serial != sparp->sparp_sg->sg_cloning_serial)
-            spar_internal_error (sparp, "sparp_" "tree_full_clone_int(): eq not cloned for a variable");
+            {
+              if (eq->e_gp != parent_gp)
+                return tgt;
+              spar_internal_error (sparp, "sparp_" "tree_full_clone_int(): eq not cloned for a variable");
+            }
           tgt->_.var.equiv_idx = eq->e_clone_idx;
           cloned_eq = SPARP_EQUIV (sparp, eq->e_clone_idx);
           for (var_pos = eq->e_var_count; var_pos--; /*no step*/)
@@ -3347,6 +3353,12 @@ sparp_tree_full_clone_int (sparp_t *sparp, SPART *orig, SPART *parent_gp)
         }
       if (NULL != orig->_.triple.options)
         tgt->_.triple.options = sparp_treelist_full_clone_int (sparp, orig->_.triple.options, parent_gp);
+      return tgt;
+    case SPAR_TRIPLE_TERM: /* RDF 1.2: an expression such as RDF_STAR_TT_IRI (?s, ?p, <<( ... )>>) can hold one */
+      tgt = (SPART *)t_box_copy ((caddr_t) orig);
+      tgt->_.triple_term.subject = sparp_tree_full_clone_int (sparp, orig->_.triple_term.subject, parent_gp);
+      tgt->_.triple_term.predicate = sparp_tree_full_clone_int (sparp, orig->_.triple_term.predicate, parent_gp);
+      tgt->_.triple_term.object = sparp_tree_full_clone_int (sparp, orig->_.triple_term.object, parent_gp);
       return tgt;
     case SPAR_BUILT_IN_CALL:
       tgt = (SPART *)t_box_copy ((caddr_t) orig);
@@ -3865,6 +3877,19 @@ sparp_distinct_varnames_of_tree (sparp_t *sparp, SPART *tree, dk_set_t *acc)
     NULL, NULL,
     sparp_gp_distinct_varnames_expn_in_cbk, NULL, sparp_gp_distinct_varnames_expn_subq_cbk,
     NULL );
+}
+
+void
+sparp_values_varnames_of_gp (SPART *memb, dk_set_t *acc)
+{
+  int ctr;
+  if ((NULL == memb) || (SPAR_GP != SPART_TYPE (memb)) || (VALUES_L != memb->_.gp.subtype) || (NULL == memb->_.gp.subquery))
+    return;
+  DO_BOX_FAST (SPART *, var, ctr, memb->_.gp.subquery->_.binv.vars)
+    {
+      t_set_push_new_string (acc, var->_.var.vname);
+    }
+  END_DO_BOX_FAST;
 }
 
 int
@@ -4660,6 +4685,7 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
   int has_tabid = 0;
   int has_ft = 0;
   int has_geo = 0;
+  int has_vector = 0;
   int has_inference = 0;
   int has_transitive = 0;
   int needs_transitive = 0;
@@ -4684,8 +4710,16 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
             spar_error (sparp, "More than one TABID is used for one triple pattern");
           has_tabid = 1; continue;
         case INFERENCE_L: has_inference = 1; continue;
-        case OFFBAND_L: case SCORE_L: case SCORE_LIMIT_L: has_ft = 1; continue;
+        case OFFBAND_L: case SCORE_L: case SCORE_LIMIT_L:
+        case SIMILARITY_L:
+        case FUZZY_L: case FUZZY_THRESHOLD_L: case FUZZY_N_L: case FUZZY_PREFIX_L:
+          has_ft = 1; continue;
         case GEO_L: case PRECISION_L: has_geo = 1; continue;
+        case SPAR_GOPT_DAMPING: case SPAR_GOPT_MAX_ITER: case SPAR_GOPT_TOLERANCE:
+        case SPAR_GOPT_NORMALIZED: case SPAR_GOPT_DIRECTED: case SPAR_GOPT_RESOLUTION:
+        case SPAR_GOPT_DIRECTION: case SPAR_GOPT_RETURN_TYPE: case SPAR_GOPT_WEIGHT: case GRAPH_L:
+        case SPAR_GOPT_SOURCE_NODE: case SPAR_GOPT_MODE: case SPAR_GOPT_EDGES:
+        case SPAR_GOPT_EDGE_PREDICATE: continue;
         case IFP_L: case SAME_AS_L: case SAME_AS_O_L: case SAME_AS_P_L: case SAME_AS_S_L: case SAME_AS_S_O_L: has_inference = 1; continue;
         case TABLE_OPTION_L: continue;
         case TRANSITIVE_L: has_transitive = 1; continue;
@@ -4698,7 +4732,15 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
         case T_NO_CYCLES_L:
         case T_NO_ORDER_L:
         case T_SHORTEST_ONLY_L:
+        case T_TRAIL_L:
           needs_transitive++; continue;
+        case T_SHORTEST_K_GROUPS_L: needs_transitive++;
+          {
+            ptrlong kgroups = (ptrlong)(val);
+            if (kgroups < 1)
+              spar_error (sparp, "The value of T_SHORTEST_K_GROUPS option should be a positive integer");
+            continue;
+          }
         case T_DIRECTION_L: needs_transitive++;
           direction = (ptrlong)(val);
           if ((direction > 3) || (direction < 1))
@@ -4752,6 +4794,9 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
         case SERVICE_L:
           has_service = 1;
           continue;
+        case INDEX_L: case INDEX_ALL_L: case RANKING_L:
+        case DISTANCE_L: case DISTANCE_LIMIT_L: case LIMIT_L: case EF_SEARCH_L:
+          has_vector = 1; continue;
         default: spar_internal_error (sparp, "sparp_" "validate_options_of_tree(): unsupported option");
         }
     }
@@ -4760,7 +4805,7 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
     case SPAR_GP:
       if (has_inference)
         spar_error (sparp, "Inference options can be specified only for plain triple patterns, not for group patterns");
-      if (has_ft || has_geo)
+      if ((has_ft || has_geo) && !has_vector)
         spar_error (sparp, "%s options can be specified only for triple patterns with special predicates, not for group patterns", (has_ft ? "Free-text" : "Spatial"));
       if (needs_transitive && !has_transitive)
         spar_error (sparp, "Transitive-specific options are used without TRANSITIVE option");
@@ -4768,7 +4813,7 @@ sparp_validate_options_of_tree (sparp_t *sparp, SPART *tree, SPART **options)
     case SPAR_TRIPLE:
       if (needs_transitive || has_transitive)
         spar_error (sparp, "Transitive-specific options can be specified only for group patterns, not for triple patterns");
-      if (has_ft || has_geo)
+      if ((has_ft || has_geo) && !has_vector)
         spar_error (sparp, "%s options can be specified only for triple patterns with special predicates, not for plain patterns", (has_ft ? "Free-text" : "Spatial"));
       if (has_service)
         spar_internal_error (sparp, "Triple pattern has SERVICE invocation options, probably due to invalid optimization");
@@ -4963,9 +5008,14 @@ spart_dump_opname (ptrlong opname, int is_op)
     case DESC_L: return "descending";
     case DESCRIBE_L: return "DESCRIBE result-mode";
     case DISTINCT_L: return "SELECT DISTINCT result-mode";
+    case DISTANCE_L: return "DISTANCE";
     case false_L: return "false boolean";
     case FILTER_L: return "FILTER";
     /* case FROM_L: return "FROM"; */
+    case FUZZY_L: return "FUZZY";
+    case FUZZY_THRESHOLD_L: return "FUZZY_THRESHOLD";
+    case FUZZY_N_L: return "FUZZY_N";
+    case FUZZY_PREFIX_L: return "FUZZY_PREFIX";
     case GRAPH_L: return "GRAPH gp";
     case IN_L: return "IN";
     case IRI_L: return "IRI builtin";
@@ -4986,6 +5036,7 @@ spart_dump_opname (ptrlong opname, int is_op)
     case SCORE_LIMIT_L: return "SCORE_LIMIT";
     case SELECT_L: return "SELECT result-mode";
     case SERVICE_L: return "SERVICE gp";
+    case SIMILARITY_L: return "SIMILARITY";
     case SUBJECT_L: return "SUBJECT";
     case true_L: return "true boolean";
     case UNION_L: return "UNION gp";
@@ -5748,6 +5799,154 @@ void sparp_jso_validate_format (sparp_t *sparp, ssg_valmode_t fmt)
 {
   if (!sparp_valmode_is_correct (fmt))
     spar_internal_error (sparp, "sparp_jso_validate_format(): custom format does not have JSO RTTI");
+}
+
+/* ============== Vector-index trigger-pair extraction ============== */
+/* Walks a finalized WHERE group-graph-pattern tree of a general (KEY/EMBEDDING/
+   WHERE) SPARQL vector index and extracts the set of (graph, predicate) pairs
+   that the pattern reads.  The result drives predicate-precise async incremental
+   maintenance: a change to a triple in (G, P) enqueues the changed subject as a
+   candidate key, and the existing processing path re-evaluates the WHERE for
+   that single key (upsert if it still matches, delete if not).
+
+   Rules (matching how RDF works -- the predicate is the unit of schema/dependency):
+   - Every indexed triple must sit inside an explicit GRAPH <iri>; if any triple
+     has a non-constant graph (default graph, variable graph, FROM-derived), the
+     whole extraction returns an EMPTY list and async maintenance is rejected.
+   - A triple with a constant IRI predicate emits a predicate-precise pair (G, P).
+   - A triple with a variable predicate or a property path emits a graph-only
+     fallback pair (G, "") for that graph; "" subsumes any precise pair for the
+     same graph (coarser graph-only scoping is the only permitted fallback).
+   - Pairs are de-duplicated.  FILTER/BIND/VALUES are ignored -- only triples
+     carry (G, P).
+   The returned SPART ** is a flat array of [graph_iri_1, pred_iri_1, ...] boxes
+   (caddr_t), suitable for passing as the `named` argument of spar_make_qm_sql()
+   to DB.DBA.VEC_INDEX_SET_TRIGGERS.  Graph IRI boxes are DV_UNAME (copied from
+   QName values) so they satisfy the named-arg keyword-type check in
+   spar_make_qm_sql(); predicate boxes are DV_UNAME for precise IRIs or a
+   DV_SHORT_STRING "" for the graph-only fallback. */
+
+static int
+spar_vec_push_trigger_pair (dk_set_t *acc, caddr_t graph_box, caddr_t pred_box)
+{
+  int is_graph_only = ('\0' == pred_box[0]);
+  dk_set_t prev = NULL, cur = *acc;
+  while (NULL != cur)
+    {
+      caddr_t eg = (caddr_t)(cur->data);
+      caddr_t ep = (caddr_t)(cur->next->data);
+      int g_match = (0 == strcmp (eg, graph_box));
+      if (g_match)
+        {
+          int ep_is_graph_only = ('\0' == ep[0]);
+          if (is_graph_only)
+            {
+              /* New graph-only subsumes any existing pair for this graph:
+                 drop the existing pair and keep scanning. */
+              dk_set_t after = cur->next->next;
+              if (NULL == prev)
+                *acc = after;
+              else
+                prev->next = after;
+              cur = after;
+              continue;
+            }
+          if (ep_is_graph_only)
+            return 0;	/* existing graph-only subsumes new precise */
+          if (0 == strcmp (ep, pred_box))
+            return 0;	/* exact duplicate */
+        }
+      prev = cur->next;
+      cur = cur->next->next;
+    }
+  t_set_push (acc, (void *) pred_box);
+  t_set_push (acc, (void *) graph_box);
+  return 0;
+}
+
+/* Returns 0 on success, -1 if a non-constant graph is found (the whole
+   extraction must then return an empty list). */
+static int
+spar_vec_collect_trigger_pairs_int (SPART *gp, dk_set_t *acc, caddr_t *default_graphs)
+{
+  SPART **members;
+  int ctr, len;
+  if (NULL == gp)
+    return 0;
+  if (SPAR_GP != SPART_TYPE (gp))
+    return 0;
+  members = gp->_.gp.members;
+  if (NULL == members)
+    return 0;
+  len = BOX_ELEMENTS_0 (members);
+  for (ctr = 0; ctr < len; ctr++)
+    {
+      SPART *memb = members[ctr];
+      int mt = SPART_TYPE (memb);
+      if (SPAR_TRIPLE == mt)
+        {
+          SPART *g = memb->_.triple.tr_graph;
+          SPART *p = memb->_.triple.tr_predicate;
+          caddr_t graph_box, pred_box;
+          if (SPAR_QNAME == SPART_TYPE (p))
+            pred_box = t_box_dv_short_string (p->_.qname.val);
+          else
+            pred_box = t_box_dv_short_string ("");	/* graph-only fallback */
+          if (SPAR_QNAME != SPART_TYPE (g))
+            {
+              /* Not inside an explicit GRAPH <iri>.  A FROM clause on the
+                 selector names the default graph(s) the pattern is read from,
+                 so the triple IS scopable after all -- to each of them, since a
+                 change in any could alter what the selector enumerates.
+                 Without FROM there is nothing to scope it to and async is
+                 rejected, as before. */
+              int gi, gn = default_graphs ? BOX_ELEMENTS_0 (default_graphs) : 0;
+              if (0 == gn)
+                return -1;	/* not graph-scopable -> reject async */
+              for (gi = 0; gi < gn; gi++)
+                spar_vec_push_trigger_pair (acc,
+                    t_box_copy (default_graphs[gi]), t_box_copy (pred_box));
+              continue;
+            }
+          graph_box = t_box_copy (g->_.qname.val);
+          spar_vec_push_trigger_pair (acc, graph_box, pred_box);
+        }
+      else if (SPAR_GP == mt)
+        {
+          int rc;
+          /* A subselect member is a GP with subtype SELECT_L and a SPAR_REQ_TOP
+             subquery; recurse into its WHERE pattern.  All other GPs (plain
+             group, UNION, OPTIONAL, GRAPH group) are recursed directly -- the
+             triples inside a GRAPH group already carry the group's IRI in
+             tr_graph. */
+          if ((SELECT_L == memb->_.gp.subtype) && (NULL != memb->_.gp.subquery)
+              && (SPAR_REQ_TOP == SPART_TYPE (memb->_.gp.subquery)))
+            rc = spar_vec_collect_trigger_pairs_int (memb->_.gp.subquery->_.req_top.pattern, acc, default_graphs);
+          else
+            rc = spar_vec_collect_trigger_pairs_int (memb, acc, default_graphs);
+          if (0 != rc)
+            return rc;
+        }
+      /* else: filters, binds, VALUES, SERVICE, etc. -- ignored */
+    }
+  return 0;
+}
+
+SPART **
+spar_vec_extract_trigger_pairs (sparp_t *sparp, SPART *where_gp, caddr_t *default_graphs)
+{
+  dk_set_t acc = NULL;
+  int rc;
+  rc = spar_vec_collect_trigger_pairs_int (where_gp, &acc, default_graphs);
+  if (0 != rc)
+    return (SPART **)t_list (0);	/* not async-scopable */
+  if (NULL == acc)
+    return (SPART **)t_list (0);	/* no triples in pattern */
+  /* The accumulator holds each pair head-first as (graph, pred) because
+     spar_vec_push_trigger_pair pushes pred then graph.  Use the order-preserving
+     conversion: t_revlist_to_array would reverse each pair to (pred, graph),
+     which VEC_INDEX_SET_TRIGGERS then stores with graph and predicate swapped. */
+  return (SPART **)t_list_to_array (acc);
 }
 
 #if 0

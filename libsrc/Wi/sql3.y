@@ -30,7 +30,7 @@
 %lex-param {yyscan_t scanner}
 /*%parse-param {sql_comp_context_t* scs_arg}*/
 /*%lex-param {sql_comp_context_t* scs_arg}*/
-%expect 19
+%expect 21
 
 
 %{
@@ -138,6 +138,7 @@ extern int scn3yylex (void *void_yylval, yyscan_t yyscanner);
 %type <tree> opt_corresponding
 %type <tree> sqlonly_query_term
 %type <tree> sparqlonly_query_term
+%type <tree> gqlonly_query_term
 %type <tree> query_term
 %type <tree> table_exp_opt
 %type <tree> table_exp
@@ -155,6 +156,7 @@ extern int scn3yylex (void *void_yylval, yyscan_t yyscanner);
 %type <subtok> insert_mode
 %type <list> column_commalist
 %type <list> index_column_commalist
+%type <list> opt_vector_index_cols
 %type <tree> opt_column_commalist
 %type <tree> priv_opt_column_commalist
 %type <tree> values_or_query_spec
@@ -248,6 +250,10 @@ extern int scn3yylex (void *void_yylval, yyscan_t yyscanner);
 %type <box> index_option
 %type <list> index_option_list
 %type <tree> opt_index_option_list
+%type <list> vector_index_option
+%type <list> vector_index_option_list
+%type <list> opt_vector_index_with
+%type <box> opt_using_model
 %type <list> column_def
 %type <tree> column_def_opt
 %type <tree> column_xml_schema_def
@@ -595,7 +601,7 @@ extern int scn3yylex (void *void_yylval, yyscan_t yyscanner);
 %token ARRAY SETS
 
 /* Extensions */
-%token CONTIGUOUS OBJECT_ID BITMAPPED UNDER CLUSTER __ELASTIC CLUSTERED VARCHAR VARBINARY BINARY LONG_L REPLACING SOFT HASH LOOP IRI_ID IRI_ID_8 SAME_AS TRANSITIVE QUIETCAST_L SPARQL_L UNAME_L
+%token CONTIGUOUS OBJECT_ID BITMAPPED UNDER CLUSTER __ELASTIC CLUSTERED VARCHAR VARBINARY BINARY LONG_L REPLACING SOFT HASH LOOP IRI_ID IRI_ID_8 SAME_AS TRANSITIVE QUIETCAST_L SPARQL_L GQL_L UNAME_L
 %token DICTIONARY_L REFERENCE_L
 
 /* Admin statements */
@@ -653,7 +659,7 @@ extern int scn3yylex (void *void_yylval, yyscan_t yyscanner);
 %token <box> TRANSACTION_L ISOLATION_L LEVEL_L READ_L COMMITTED_L UNCOMMITTED_L REPEATABLE_L SERIALIZABLE_L
 
  /* transitive subquery options */
-%token T_FINAL_AS T_MIN T_MAX T_IN T_OUT T_SHORTEST_ONLY T_DISTINCT T_EXISTS T_NO_ORDER T_NO_CYCLES T_CYCLES_ONLY T_END_FLAG T_DIRECTION
+%token T_FINAL_AS T_MIN T_MAX T_IN T_OUT T_SHORTEST_ONLY T_DISTINCT T_EXISTS T_NO_ORDER T_NO_CYCLES T_CYCLES_ONLY T_END_FLAG T_DIRECTION T_TRAIL T_SHORTEST_K_GROUPS
 
 
 
@@ -1062,6 +1068,59 @@ create_index_def
 	ON q_table_name '(' index_column_commalist ')' PARTITION opt_cluster col_part_list opt_not_exists
 { ST * opts = (ST *) t_box_append_1  ((caddr_t) $2, (caddr_t) t_listst (5, PARTITION_DEF,  NULL, NULL, $11, t_list_to_array ($12)));
 		 $$ = t_listst (6, INDEX_DEF, $4, $6, t_list_to_array ($8), opts, (ptrlong) $13); }
+	| CREATE opt_index_option_list VECTOR_L INDEX index
+		ON q_table_name opt_vector_index_cols opt_using_model opt_vector_index_with opt_not_exists
+		{
+		  /* USING '<model>' is optional: present => model path (option "m");
+		     absent => precomputed-vector column (no model), which the native
+		     layer requires WITH (source_kind = 'vector') to accept.
+
+		     The ('<column>') list is optional too.  When it is omitted the
+		     column array reaches ddl_index_def empty and vvec_prepare_index_opts
+		     infers it, which it will only do when the table leaves no choice --
+		     see the comment there. */
+		  ST * opts = (ST *) box_copy_tree ((box_t) $2);
+		  caddr_t model = (caddr_t) $9;
+		  caddr_t * v_opts;
+		  if (model)
+		    v_opts = (caddr_t *) t_list_to_array (t_CONS (t_box_string ("m"), t_CONS (t_box_string (model), $10)));
+		  else
+		    v_opts = (caddr_t *) t_list_to_array ($10);
+		  opts = (ST *) t_box_append_1 ((caddr_t) opts, (caddr_t) OPT_VECTOR);
+		  opts = (ST *) t_box_append_1 ((caddr_t) opts, (caddr_t) v_opts);
+		  opts = (ST *) t_box_append_1 ((caddr_t) opts, (caddr_t) t_box_string ("no_fill"));
+		  opts = (ST *) t_box_append_1 ((caddr_t) opts, (caddr_t) box_num (1));
+		  $$ = t_listst (6, INDEX_DEF, $5, $7, t_list_to_array ($8), opts, (ptrlong) $11);
+		}
+	;
+
+opt_using_model
+	: /* empty */		{ $$ = NULL; }
+	| USING STRING		{ $$ = $2; }
+	;
+
+opt_vector_index_cols
+	: /* empty */				{ $$ = NULL; }
+	| '(' index_column_commalist ')'	{ $$ = $2; }
+	;
+
+vector_index_option
+	: identifier COMPARISON signed_literal
+		{
+		  if (BOP_EQ != $2)
+		    yyerror (scanner, "'=' expected");
+		  $$ = t_CONS (t_box_string ($1), t_CONS ($3, NULL));
+		}
+	;
+
+vector_index_option_list
+	: vector_index_option { $$ = $1; }
+	| vector_index_option_list ',' vector_index_option { $$ = t_NCONC ($1, $3); }
+	;
+
+opt_vector_index_with
+	: /* empty */ { $$ = NULL; }
+	| WITH '(' vector_index_option_list ')' { $$ = $3; }
 	;
 
 drop_index
@@ -1188,6 +1247,10 @@ view_def_select_and_opt
 			sqlp_view_def ((ST **) $1,
 			  $3, 0), NULL, (ptrlong) $4); }
 	| opt_column_commalist AS SPARQL_L sqlonly_query_exp
+		{ $$ = t_listst (5, VIEW_DEF, NULL /* temp value, will set in view_def rule */,
+			sqlp_view_def ((ST **) $1,
+			  $4, 0), NULL, (ptrlong) 0); }
+	| opt_column_commalist AS GQL_L sqlonly_query_exp
 		{ $$ = t_listst (5, VIEW_DEF, NULL /* temp value, will set in view_def rule */,
 			sqlp_view_def ((ST **) $1,
 			  $4, 0), NULL, (ptrlong) 0); }
@@ -1884,8 +1947,10 @@ trans_opt
 	| T_EXISTS { global_trans->_.trans.exists = 1; }
 	| T_NO_CYCLES { global_trans->_.trans.no_cycles = 1; }
 	| T_CYCLES_ONLY { global_trans->_.trans.cycles_only = 1; }
+	| T_TRAIL { global_trans->_.trans.trail = 1; }
 	| T_NO_ORDER { global_trans->_.trans.no_order = 1; }
 	| T_SHORTEST_ONLY { global_trans->_.trans.shortest_only = 1; }
+	| T_SHORTEST_K_GROUPS INTNUM { global_trans->_.trans.shortest_k_groups = unbox ($2); }
 	| T_IN colnum_commalist { global_trans->_.trans.in = (ptrlong*) $2; }
  	| T_OUT colnum_commalist { global_trans->_.trans.out = (ptrlong*) $2; }
 	| T_END_FLAG  INTNUM { global_trans->_.trans.end_flag = (ptrlong)sqlp_col_num ($2); }
@@ -2015,11 +2080,13 @@ sqlonly_query_exp
 query_exp
 	: sqlonly_query_exp
         | sparqlonly_query_term
+        | gqlonly_query_term
 	;
 
 query_or_sparql_exp
 	: sqlonly_query_exp
 	| SPARQL_L sqlonly_query_exp	{ $$ = $2; }
+	| GQL_L sqlonly_query_exp	{ $$ = $2; }
 	;
 
 non_final_union_exp
@@ -2053,9 +2120,14 @@ sparqlonly_query_term
 	: '(' SPARQL_L sqlonly_query_exp ')' opt_order_by_clause	{ $$ = sqlp_inline_order_by ($3, (ST **) $5); }
 	;
 
+gqlonly_query_term
+	: '(' GQL_L sqlonly_query_exp ')' opt_order_by_clause	{ $$ = sqlp_inline_order_by ($3, (ST **) $5); }
+	;
+
 query_term
 	: sqlonly_query_term	{ $$ = $1; }
 	| sparqlonly_query_term	{ $$ = $1; }
+	| gqlonly_query_term	{ $$ = $1; }
 	;
 
 opt_corresponding
@@ -2287,15 +2359,18 @@ opt_group_by_clause
  		}
 	| GROUP BY ROLLUP '(' ordering_spec_commalist ')'
 		{
-			dk_set_t group_by_full = 0;
-			dk_set_t first_group_by_key = (dk_set_t)$5;
-			while (first_group_by_key)
-			{
-			  group_by_full = t_NCONC (group_by_full, t_CONS (t_list_to_array (first_group_by_key), NULL));
-			  first_group_by_key = first_group_by_key->next;
-			}
-			group_by_full = t_NCONC (group_by_full, t_CONS (t_list_to_array (NULL), NULL));
-			$$ = (ST*) t_list_to_array (group_by_full);
+			dk_set_t sets = NULL;
+			caddr_t *keys = (caddr_t *) t_list_to_array ($5);
+			int len = BOX_ELEMENTS (keys);
+			t_set_push (&sets, keys);
+			while (--len > 0)
+			  {
+			    caddr_t *prefix = (caddr_t *) t_alloc_box (len * sizeof (caddr_t), DV_ARRAY_OF_POINTER);
+			    memcpy (prefix, keys, len * sizeof (caddr_t));
+			    t_set_push (&sets, prefix);
+			  }
+			t_set_push (&sets, t_list (0));
+			$$ = (ST*) t_list_to_array (dk_set_nreverse (sets));
 		}
 	| GROUP BY CUBE '(' ordering_spec_commalist ')'
 		{
@@ -2404,6 +2479,7 @@ between_predicate
 		{ ST *copy = (ST *) t_box_copy_tree ((caddr_t) $1);
 		  ST *low_test;
 		  ST *high_test;
+		  sqlp_new_serials (copy);
 		  BIN_OP (low_test, BOP_LT, $1, $4);
 		  BIN_OP (high_test, BOP_GT, copy, $6);
 		  BIN_OP ($$, BOP_OR, low_test, high_test);
@@ -2412,6 +2488,7 @@ between_predicate
 		{ ST *copy = (ST *) t_box_copy_tree ((caddr_t) $1);
 		  ST *low_test;
 		  ST *high_test;
+		  sqlp_new_serials (copy);
 		  BIN_OP (low_test, BOP_GTE, $1, $3);
 		  BIN_OP (high_test, BOP_LTE, copy, $5);
 		  BIN_OP ($$, BOP_AND, low_test, high_test);
@@ -2511,6 +2588,7 @@ scalar_subquery
 subquery
 	: '(' sqlonly_query_exp ')'	{ $$ = $2; }
 	| '(' SPARQL_L sqlonly_query_exp ')'	{ $$ = $3; }
+	| '(' GQL_L sqlonly_query_exp ')'	{ $$ = $3; }
 	;
 
 /* scalar expressions */
@@ -3544,6 +3622,10 @@ statement_in_cs_oper
           ST *qry = $2;
           ST *scalar_qry = $$ = (ST *) t_list (2, SCALAR_SUBQ, sqlp_add_top_1 (qry));
           $$ = t_listst (3, CALL_STMT, t_sqlp_box_id_upcase ("isnull"), t_list (1, scalar_qry)); }
+        | GQL_L sqlonly_query_exp ';' {
+          ST *qry = $2;
+          ST *scalar_qry = $$ = (ST *) t_list (2, SCALAR_SUBQ, sqlp_add_top_1 (qry));
+          $$ = t_listst (3, CALL_STMT, t_sqlp_box_id_upcase ("isnull"), t_list (1, scalar_qry)); }
 	;
 
 statement
@@ -3699,6 +3781,7 @@ call_statement
 	: CALL function_name '(' opt_arg_commalist ')'
 		{ $$ = t_listst (3, CALL_STMT, $2, t_list_to_array ($4)); }
 	| SPARQL_L function_call	{ $$ = $2; }
+	| GQL_L function_call	{ $$ = $2; }
 	| function_call			{ $$ = $1; }
 	;
 
@@ -4595,4 +4678,3 @@ partition_def
 	: ALTER INDEX NAME ON q_table_name PARTITION opt_cluster col_part_list
 { $$ = t_listst (5, PARTITION_DEF,  $5, $3, $7, t_list_to_array ($8)); }
 	;
-

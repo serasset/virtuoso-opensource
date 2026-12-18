@@ -229,36 +229,52 @@ ssg_sd_opname (sparp_t *sparp, ptrlong opname, int is_op)
     case DATATYPE_L: return "DATATYPE";
     case DESC_L: return "DESC";
     case DESCRIBE_L: return "DESCRIBE";
+    case DISTANCE_L: return "DISTANCE";
+    case DISTANCE_LIMIT_L: return "DISTANCE_LIMIT";
     case DISTINCT_L: return "SELECT DISTINCT";
+    case EF_SEARCH_L: return "EF_SEARCH";
     case false_L: return "false";
     case FILTER_L: return "FILTER";
     /* case FROM_L: return "FROM"; */
+    case SPAR_GOPT_DAMPING: return "DAMPING";
+    case SPAR_GOPT_DIRECTION: return "DIRECTION";
+    case SPAR_GOPT_DIRECTED: return "DIRECTED";
+    case FUZZY_L: return "FUZZY";
+    case FUZZY_THRESHOLD_L: return "FUZZY_THRESHOLD";
+    case FUZZY_N_L: return "FUZZY_N";
+    case FUZZY_PREFIX_L: return "FUZZY_PREFIX";
     case GEO_L: return "GEO";
     /* case GRAPH_L: return "GRAPH"; */
     case IFP_L: return "IFP";
     case IN_L: return "IN";
+    case INDEX_L: return "INDEX";
+    case INDEX_ALL_L: return "INDEX *";
     case INFERENCE_L: return "INFERENCE";
     case IRI_L: return "IRI";
     case LANG_L: return "LANG";
     case LIKE_L: return "LIKE";
     case LIMIT_L: return "LIMIT";
+    case SPAR_GOPT_MAX_ITER: return "MAX_ITER";
     /* case NAMED_L: return "FROM NAMED"; */
     case NIL_L: return "NIL";
+    case SPAR_GOPT_NORMALIZED: return "NORMALIZED";
     /* case OBJECT_L: return "OBJECT"; */
     case OFFBAND_L: return "OFFBAND";
     case OFFSET_L: return "OFFSET";
     case OPTIONAL_L: return "OPTIONAL";
     case ORDER_L: return "ORDER";
     case PRECISION_L: return "PRECISION";
+    case RANKING_L: return "RANKING";
     /* case PREDICATE_L: return "PREDICATE"; */
     /* case PREFIX_L: return "PREFIX"; */
     case SCORE_L: return "SCORE";
     case SCORE_LIMIT_L: return "SCORE_LIMIT";
     case SELECT_L: return "SELECT";
     case SILENT_L: return "SILENT";
+    case SIMILARITY_L: return "SIMILARITY";
     /* case SUBJECT_L: return "SUBJECT"; */
     case T_CYCLES_ONLY_L: return "T_CYCLES_ONLY";
-    case T_DIRECTION_L: return "T_DIRECTORY";
+    case T_DIRECTION_L: return "T_DIRECTION";
     case T_DISTINCT_L: return "T_DISTINCT";
     case T_END_FLAG_L: return "T_END_FLAG";
     case T_EXISTS_L: return "T_EXISTS";
@@ -270,7 +286,9 @@ ssg_sd_opname (sparp_t *sparp, ptrlong opname, int is_op)
     case T_NO_ORDER_L: return "T_NO_ORDER";
     case T_OUT_L: return "T_OUT";
     case T_SHORTEST_ONLY_L: return "T_SHORTEST_ONLY";
+    case T_SHORTEST_K_GROUPS_L: return "T_SHORTEST_K_GROUPS";
     case T_STEP_L: return "T_STEP";
+    case T_TRAIL_L: return "T_TRAIL";
     case TRANSITIVE_L: return "TRANSITIVE";
     case true_L: return "true";
     case SAME_AS_L: return "SAME_AS";
@@ -281,6 +299,13 @@ ssg_sd_opname (sparp_t *sparp, ptrlong opname, int is_op)
     case UNION_L: return "UNION";
     case SPAR_UNION_WO_ALL: return "UNION";
     /* case WHERE_L: return "WHERE"; */
+    case SPAR_GOPT_WEIGHT: return "WEIGHT";
+    case SPAR_GOPT_TOLERANCE: return "TOLERANCE";
+    case SPAR_GOPT_RESOLUTION: return "RESOLUTION";
+    case SPAR_GOPT_RETURN_TYPE: return "RETURN_TYPE";
+    case SPAR_GOPT_SOURCE_NODE: return "SOURCE_NODE";
+    case SPAR_GOPT_MODE: return "MODE";
+    case SPAR_GOPT_EDGES: return "EDGES";
 
 #if 0
     case SPAR_BLANK_NODE_LABEL: return "blank node label";
@@ -598,7 +623,7 @@ ssg_sdprint_option_list (spar_sqlgen_t *ssg, SPART **options)
       switch (opt_id)
         {
         case T_CYCLES_ONLY_L: case T_DISTINCT_L: case T_EXISTS_L: case T_NO_CYCLES_L:
-        case T_NO_ORDER_L: case T_SHORTEST_ONLY_L: case TRANSITIVE_L: case IFP_L:
+        case T_NO_ORDER_L: case T_SHORTEST_ONLY_L: case T_TRAIL_L: case TRANSITIVE_L: case IFP_L: case INDEX_ALL_L:
           ssg_puts (ssg_sd_opname (ssg->ssg_sparp, opt_id, 0));
           break;
         case T_STEP_L:
@@ -614,14 +639,28 @@ ssg_sdprint_option_list (spar_sqlgen_t *ssg, SPART **options)
           ssg->ssg_inside_t_inouts = 0;
           break;
         default:
-          ssg_puts (ssg_sd_opname (ssg->ssg_sparp, opt_id, 0));
-          ssg_sdprint_tree (ssg, opt_val);
-          break;
+          {
+            const char *opname = ssg_sd_opname (ssg->ssg_sparp, opt_id, 0);
+            if (NULL == opname)
+              spar_error (ssg->ssg_sparp, "Triple option %ld can not be rendered in SPARQL text", (long) opt_id);
+            ssg_puts (opname);
+            ssg_sdprint_tree (ssg, opt_val);
+            break;
+          }
         }
     }
   END_DO_BOX_FAST_STEP2;
   if (inside_option_list)
     ssg_putchar (')');
+}
+
+/* the service storage's default map stands for whatever the endpoint has; naming it would match the endpoint's own empty map */
+static int
+ssg_sd_qm_is_dflt_service_map (quad_map_t *qm)
+{
+  jso_rtti_t *qm_rtti = (jso_rtti_t *)gethash (qm, jso_rttis_of_structs);
+  return ((NULL != qm_rtti) && (NULL != qm_rtti->jrtti_inst_iri)
+    && !strcmp (qm_rtti->jrtti_inst_iri, uname_virtrdf_ns_uri_DefaultServiceMap) );
 }
 
 void
@@ -1244,7 +1283,8 @@ args_printed:
           (1 == BOX_ELEMENTS_0 (tree->_.triple.tc_list)) &&
           (NULL != ssg->ssg_sparp->sparp_storage) &&
           (0 != (BOX_ELEMENTS_0 (ssg->ssg_sparp->sparp_storage->qsUserMaps) +
-              BOX_ELEMENTS_0 (ssg->ssg_sparp->sparp_storage->qsMjvMaps) ) ) );
+              BOX_ELEMENTS_0 (ssg->ssg_sparp->sparp_storage->qsMjvMaps) ) ) &&
+          !ssg_sd_qm_is_dflt_service_map (tree->_.triple.tc_list[0]->tc_qm) );
         if (ssg->ssg_sd_forgotten_dot)
           {
             if ((OPTIONAL_L == tree->_.triple.subtype) ||

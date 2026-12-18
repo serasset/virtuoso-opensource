@@ -25,9 +25,10 @@ TOP=@TOP@
 
 check_SCRIPTS = \
 	bpel.sh \
-	byteorder.sh \
+	check_test_registration.sh \
 	clean.sh \
 	epilog.sh \
+	generate-rdf12-tests.sh \
 	go_functions.sh \
 	gtkbench.sh \
 	inprocess.sh \
@@ -60,6 +61,11 @@ check_SCRIPTS = \
 	testall.sh \
 	testlib.sh \
 	tgraphql.sh \
+	tgql_compat.sh \
+	tgql_rdf_equiv.sh \
+	tgql_unit.sh \
+	tgraphalgo.sh \
+	tgraphalgo.sql \
 	thttp.sh \
 	timsg.sh \
 	tjdbc.sh \
@@ -68,8 +74,13 @@ check_SCRIPTS = \
 	toptitpcd.sh \
 	tp.sh \
 	tpcd.sh \
+	tplugin_load.sh \
 	tproviders.sh \
 	tproxy.sh \
+	tr2rml.sh \
+	trdf12.sh \
+	trdf12tt.sh \
+	trdfstar.sh \
 	trecov.sh \
 	trecov_schema.sh \
 	trepl.sh \
@@ -77,6 +88,8 @@ check_SCRIPTS = \
 	treplh.sh \
 	tsec.sh \
 	tsoap12.sh \
+	tsparql12.sh \
+	tsparql12_langdir.sh \
 	tsql.sh \
 	tsql2.sh \
 	tsql3.sh \
@@ -89,6 +102,45 @@ check_SCRIPTS = \
 	tupgrade_recov.sh \
 	tvad.sh \
 	tvad2.sh \
+	tlongany.sh \
+	tvvec.sh \
+	tvvec_crash_recovery.sh \
+	tvvec_recover_interrupted.sh \
+	tvvec_chunked_replay.sh \
+	tvvec_chunked_replay_crash.sh \
+	tvvec_rebuild_durable.sh \
+	tvvec_rebuild_option.sh \
+	tvvec_filter_mode.sh \
+	tvvec_hidden_guard.sh \
+	tvvec_memguard.sh \
+	tvvec_concurrency.sh \
+	tvvec_onnx_lifecycle.sh \
+	tvvec_onnx_tensor.sh \
+	tvvec_onnx_tokenizer.sh \
+	tvvec_onnx_summarize.sh \
+	tvvec_onnx_export_tool.sh \
+	tvvec_passthrough_column.sh \
+	tvvec_vector_math.sh \
+	tvvec_ann_topk.sh \
+	tvvec_backup.sh \
+	tvvec_page_log.sh \
+	tvvec_recovery_graph.sh \
+	tvvec_explain_ctx.sh \
+	tvvec_obsolete_plugin.sh \
+	tvvec_space.sh \
+	tvvec_literal_ids.sh \
+	tvvec_redo_after_create.sh \
+	tvvec_refresh_ops.sh \
+	tvvec_rebuild_guard.sh \
+	tvvec_packed_insert.sh \
+	tvvec_onnx_padding.sh \
+	tvvec_onnx_batching.sh \
+	tvvec_simd.sh \
+	tvvec_refresh_log_limit.sh \
+	tvvec_refresh_threads.sh \
+	tvvec_onnx_bpe.sh \
+	tvvec_rollback_undo.sh \
+	tvvec_rdf_quad.sh \
 	tvsp.sh \
 	tvspx.sh \
 	tvspxex.sh \
@@ -135,6 +187,7 @@ EXTRA_DIST= \
 	$(srcdir)/*.nq \
 	$(srcdir)/*.pem \
 	$(srcdir)/*.sql \
+	$(srcdir)/onnx_embedding_mock.py \
 	$(srcdir)/*.ttl \
 	$(srcdir)/*.txt \
 	$(srcdir)/*.vsp \
@@ -155,6 +208,32 @@ EXTRA_DIST= \
 	$(srcdir)/tdav_meta_050512.zip \
 	$(srcdir)/tdav_meta_050528.zip \
 	$(srcdir)/tgql_intro.ql \
+	$(srcdir)/tgql_compat.sql \
+	$(srcdir)/test_gql_rdf_api.sql \
+	$(srcdir)/test_gql_rdf_inference.sql \
+	$(srcdir)/test_gql_rdf_load.sql \
+	$(srcdir)/test_gql_rdf_acid.sql \
+	$(srcdir)/test_gql_golden.sql \
+	$(srcdir)/test_gql_lexer.sql \
+	$(srcdir)/test_gql_expr.sql \
+	$(srcdir)/test_gql_parser.sql \
+	$(srcdir)/test_gql_translate.sql \
+	$(srcdir)/test_gql_functions.sql \
+	$(srcdir)/test_gql_runtime.sql \
+	$(srcdir)/test_gql_stats.sql \
+	$(srcdir)/test_gql_e2e.sql \
+	$(srcdir)/test_gql_scaling.sql \
+	$(srcdir)/test_gql_exec.sql \
+	$(srcdir)/test_gql_cache.sql \
+	$(srcdir)/test_gql_param.sql \
+	$(srcdir)/test_gql_batch.sql \
+	$(srcdir)/test_gql_edges.sql \
+	$(srcdir)/test_gql_match_semantics.sql \
+	$(srcdir)/test_gql_dml_semantics.sql \
+	$(srcdir)/test_gql_count_preagg.sql \
+	$(srcdir)/test_gql_shortest_groups.sql \
+	$(srcdir)/test_gql_large.sql \
+	$(srcdir)/test_gql_pg_ddl.sql \
 	$(srcdir)/tpcd.sh \
 	$(srcdir)/tpc-h/*.sql \
 	$(srcdir)/treplh-dsn-odbc.cfg \

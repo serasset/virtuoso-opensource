@@ -635,6 +635,9 @@ caddr_t ddl_col_nullable (char *name);
 /* log.c */
 
 void log_insert (lock_trx_t * lt, row_delta_t * rd, int flag);
+void log_vec_page (lock_trx_t * lt, key_id_t key_id, dp_addr_t dp, int offset, db_buf_t bytes, int len);
+void log_vec_page_record (dk_session_t * ses, key_id_t key_id, dp_addr_t dp, int offset, db_buf_t bytes, int len);
+int log_vec_page_sync (lock_trx_t * lt, dk_session_t * records);
 #define LOG_KEY_ONLY 128 /* or to insert flags to mark that the rd's key only is to be remade at replay */
 #define LOG_SYNC 256  /* with non txn insert, log_insert with this flag writes immediately */
 #define LOG_ANY_AS_STRING 512
@@ -966,6 +969,7 @@ void time_t_to_dt (time_t tim, long fraction, char *dt);
 int file_mtime_to_dt (const char * name, char *dt);
 #endif
 void dt_date_round (char *dt);
+void dt_to_col_dtp (char *dt, dtp_t col_dtp);
 void dt_to_tv (char *dt, char *tv);
 
 /* sqltrig.c */
@@ -1064,6 +1068,7 @@ extern void qi_check_stack (query_instance_t *qi, void *addr, ptrlong margin);
 #define CALL_STACK_MARGIN (AUTO_QI_DEFAULT_SZ + (3000 * sizeof (caddr_t)))
 #define OL_BACKUP_STACK_MARGIN (4*PAGE_SZ + 1000 * sizeof (caddr_t))
 #define AC_STACK_MARGIN (3000 * sizeof (caddr_t)) /* do not do autocompact if less */
+#define QN_STACK_MARGIN INS_STACK_MARGIN
 
 /* row.c */
 
@@ -1267,6 +1272,8 @@ caddr_t mp_box_to_any_1 (caddr_t data, caddr_t * err_ret, mem_pool_t *ap, int se
 #define DKS_TO_HA_DISK_ROW 4 /*!< flag to indicate that the destination is a temp table with no sorting and box_to_any_1 serialization in a column */
 #define DKS_TO_DC 8
 #define DKS_REPLICATION 16
+#define DKS_RB_COMPLETE 64	/*!< query private state: a complete rdf box keeps its content, not just the id */
+void rb_serialize_complete (caddr_t x, dk_session_t * ses);
 
 caddr_t box_to_shorten_any (caddr_t data, caddr_t * err_ret);
 char* __get_column_name (oid_t col_id, dbe_key_t *key);

@@ -50,6 +50,8 @@ typedef struct rdf_inf_ctx_s
   id_hash_t *	ric_samples;				/*!< Cardinality estimates with this inf ctx enabled */
   dk_mutex_t *	ric_mtx;				/*!< Mutex for ric_samples sample cache */
   dk_hash_t *	ric_p_stat;
+  float		ric_superclass_fanout;			/*!< Rows per stored type triple out of the superclass iterator: mean of 1 + distinct superclasses over the classes.  counted at the end of rdfs_load_schema (), 0 when an edge is added after */
+  float		ric_superproperty_fanout;		/*!< The same for properties and the superproperty iterator */
 } rdf_inf_ctx_t;
 
 
@@ -124,6 +126,7 @@ typedef struct trans_state_s
 {
   caddr_t	tst_value;
   caddr_t	tst_data;
+  caddr_t	tst_edge; /* for TRAIL: the edge (triple) traversed to reach this node */
   struct trans_state_s * 	tst_prev;
   int		tst_depth;
   int		tst_path_no; /* in result set, identifies the path. Set to -1 if this tst is not the last of the path */
@@ -140,6 +143,10 @@ typedef struct trans_set_s
   struct trans_set_s *	ts_target_ts; /* if doing both ends against the middle, a tst is a result if its input equals the input of one of the values in this ts */
   int	ts_target_flag_col; /* if the dt has a col that indicates a successful path, this is its position */
   int		ts_max_depth;
+  int		ts_level; /* depth of the newest states.  Searching from both ends, a path is joined where the levels of the two add up to its length */
+  trans_state_t *	ts_join_tst; /* with t_distinct from both ends, the shortest meeting found in the current step, kept in the primary's set */
+  trans_state_t *	ts_join_complement;
+  char		ts_joined; /* the ends have been joined, with a row or without one if shorter than t_min */
   dk_set_t	ts_result;
   dk_set_t	ts_last_result;
   dk_set_t 	ts_current_result;
@@ -162,9 +169,11 @@ struct trans_node_s
   char		tn_distinct;
   char		tn_no_cycles;
   char		tn_cycles_only;
+  char		tn_trail; /* GQL TRAIL path mode: no edge (triple) repeated in a path */
   char		tn_ordered;
   char		tn_ends_given; /* both start and end are given */
   char		tn_shortest_only; /* if both ends given, generate all paths with length equal to the shortest path length */
+  ptrlong	tn_shortest_k_groups; /* GQL SHORTEST k GROUPS: if > 0, return all paths belonging to the k shortest distinct path lengths (generalization of tn_shortest_only for k > 1) */
   char		tn_direction;
   char		tn_is_second_in_direction3;
   trans_node_t *	tn_complement; /* from left-right and back */

@@ -295,6 +295,91 @@ create procedure jacts_dump_results ()
 }
 ;
 
+--
+-- A document big enough that the vectored loader sends quads to the store while
+-- it is still parsing: DB.DBA.TTLP_RL_TRIPLE_L sends a batch once the dpipe holds
+-- more than 30 MB, about 90,000 short quads.  The JSON-LD loader never gave the
+-- triple feed its graph, so the callbacks got graph 0, that batch failed with
+-- SR130 and the load stopped part way.
+--
+create function TJSONLD_BIG_DOC (in n integer) returns varchar
+{
+  declare ses any;
+  declare i integer;
+  ses := string_output ();
+  http ('{ "@context": { "v": { "@id": "urn:tjsonld:big:v" } }, "@graph": [', ses);
+  for (i := 0; i < n; i := i + 1)
+    http (sprintf ('%s{ "@id": "urn:tjsonld:big:s%d", "v": [ "a%d", "b%d" ] }', case when i > 0 then ',' else '' end, i, i, i), ses);
+  http (' ] }', ses);
+  return string_output_string (ses);
+}
+;
+
+SPARQL CLEAR GRAPH <urn:tjsonld:big>;
+DB.DBA.RDF_LOAD_JSON_LD (TJSONLD_BIG_DOC (60000), '', 'urn:tjsonld:big');
+ECHO BOTH $IF $EQU $STATE OK "PASSED" "***FAILED";
+ECHO BOTH ": a JSON-LD document of 120000 quads, sent to the store while parsing, loads STATE=" $STATE " MESSAGE=" $MESSAGE "\n";
+
+select count (*) from DB.DBA.RDF_QUAD where G = iri_to_id ('urn:tjsonld:big');
+ECHO BOTH $IF $EQU $LAST[1] 120000 "PASSED" "***FAILED";
+ECHO BOTH ": all 120000 quads of the big JSON-LD document are in its graph, got " $LAST[1] "\n";
+
+SPARQL CLEAR GRAPH <urn:tjsonld:big>;
+
+--
+-- The parser keeps its working memory in the thread's temp pool and ran the
+-- triple callbacks inside it, so SQL in a callback saw the parser's pool.
+-- json_parse () in a callback started a pool of its own over it ("MP
+-- reallocated"), and a vectored insert in a callback (insert ... select)
+-- cleared the thread's pool, so the parser then had none for its next
+-- allocation.
+--
+create procedure TJSONLD_CB_JSON (inout g_iid any, inout s_uri varchar, inout p_uri varchar,
+  inout o_val any, inout o_type varchar, inout o_lang varchar, inout app_env any)
+{
+  dict_put (app_env, vector (s_uri, p_uri, o_val), length (json_parse ('{ "k": [ 1, 2 ] }')));
+}
+;
+
+create table TJSONLD_CB_LOG (S varchar primary key)
+;
+
+create procedure TJSONLD_CB_INSERT (inout g_iid any, inout s_uri varchar, inout p_uri varchar,
+  inout o_val any, inout o_type varchar, inout o_lang varchar, inout app_env any)
+{
+  insert soft TJSONLD_CB_LOG (S) select s_uri from DB.DBA.SYS_USERS where U_NAME = 'dba';
+  dict_put (app_env, vector (s_uri, p_uri, o_val), 1);
+}
+;
+
+-- loads three triples through the given literal callback, returns how many it got
+create function TJSONLD_CB_LOAD (in cb varchar) returns integer
+{
+  declare d any;
+  d := dict_new ();
+  rdf_load_jsonld ('{ "@graph": [ { "@id": "urn:tjsonld:cb:s1", "urn:tjsonld:cb:p": "one" },
+    { "@id": "urn:tjsonld:cb:s2", "urn:tjsonld:cb:p": "two" },
+    { "@id": "urn:tjsonld:cb:s3", "urn:tjsonld:cb:p": 3.5 } ] }', '', 'urn:tjsonld:cb', 0,
+    vector ('DB.DBA.RDF_TTL2HASH_EXEC_NEW_GRAPH', 'DB.DBA.RDF_TTL2HASH_EXEC_NEW_BLANK', 'DB.DBA.RDF_TTL2HASH_EXEC_GET_IID',
+      'DB.DBA.RDF_TTL2HASH_EXEC_TRIPLE', cb, '', 'DB.DBA.TTLP_EV_REPORT_DEFAULT'), d);
+  return dict_size (d);
+}
+;
+
+select TJSONLD_CB_LOAD ('DB.DBA.TJSONLD_CB_JSON');
+ECHO BOTH $IF $EQU $LAST[1] 3 "PASSED" "***FAILED";
+ECHO BOTH ": a JSON-LD triple callback that calls json_parse () gets all 3 triples, got " $LAST[1] "\n";
+
+select TJSONLD_CB_LOAD ('DB.DBA.TJSONLD_CB_INSERT');
+ECHO BOTH $IF $EQU $LAST[1] 3 "PASSED" "***FAILED";
+ECHO BOTH ": a JSON-LD triple callback that runs insert ... select gets all 3 triples, got " $LAST[1] "\n";
+
+select count (*) from TJSONLD_CB_LOG;
+ECHO BOTH $IF $EQU $LAST[1] 3 "PASSED" "***FAILED";
+ECHO BOTH ": the insert ... select callback stored a row for each subject, got " $LAST[1] "\n";
+
+drop table TJSONLD_CB_LOG;
+
 jacts_run_all();
 ECHO BOTH $IF $EQU $STATE OK "PASSED" "*** FAILED";
 SET ARGV[$LIF] $+ $ARGV[$LIF] 1;
@@ -304,3 +389,73 @@ ECHO BOTH $IF $EQU $STATE OK "PASSED" "*** FAILED";
 SET ARGV[$LIF] $+ $ARGV[$LIF] 1;
 ECHO BOTH ": JSON-LD results check STATE=" $STATE " MESSAGE=" $MESSAGE "\n";
 
+
+--
+-- Native JSON numbers.  JSON-LD 1.1 (toRdf, Object to RDF Conversion) makes
+-- a number with a non-zero fractional part, or of 10^21 or more, an
+-- xsd:double, and any other number an xsd:integer; JSON itself has no
+-- decimal type.  The loader made a number with an exponent an xsd:string
+-- (a stray break in jsonld.y) and a number with a '.' an xsd:decimal.
+--
+SPARQL CLEAR GRAPH <urn:tjsonld:num>;
+DB.DBA.RDF_LOAD_JSON_LD ('{ "@context": { "v": { "@id": "urn:tjsonld:v" } }, "@graph": [
+  { "@id": "urn:tjsonld:int", "v": 12000 },
+  { "@id": "urn:tjsonld:frac", "v": 2500.5 },
+  { "@id": "urn:tjsonld:exp", "v": 2.25e0 },
+  { "@id": "urn:tjsonld:expint", "v": 1.5e3 },
+  { "@id": "urn:tjsonld:zero", "v": 2.0 },
+  { "@id": "urn:tjsonld:huge", "v": 1e21 },
+  { "@id": "urn:tjsonld:arr", "v": [ 7, 0.5 ] },
+  { "@id": "urn:tjsonld:typed", "v": { "@value": 5, "@type": "http://www.w3.org/2001/XMLSchema#int" } } ] }', '', 'urn:tjsonld:num');
+
+-- datatype and value of the objects of one subject, sorted, as text
+create function TJSONLD_NUM (in subj_iri varchar) returns varchar
+{
+  declare st, msg, mdta, rset any;
+  declare inx integer;
+  declare res varchar;
+  st := '00000';
+  exec (sprintf ('sparql select (str (datatype (?o)) as ?dt) (str (?o) as ?lex) from <urn:tjsonld:num> where { <%s> <urn:tjsonld:v> ?o } order by str (?o)', subj_iri),
+    st, msg, vector (), 0, mdta, rset);
+  if (st <> '00000')
+    return 'error ' || st;
+  res := '';
+  for (inx := 0; inx < length (rset); inx := inx + 1)
+    res := res || case when inx > 0 then ' ' else '' end || subseq (rset[inx][0], 33) || ':' || rset[inx][1];
+  return res;
+}
+;
+
+select TJSONLD_NUM ('urn:tjsonld:int');
+ECHO BOTH $IF $EQU $LAST[1] "integer:12000" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 12000 loads as an xsd:integer, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:typed');
+ECHO BOTH $IF $EQU $LAST[1] "int:5" "PASSED" "***FAILED";
+ECHO BOTH ": a number with an explicit @type keeps it, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:exp');
+ECHO BOTH $IF $EQU $LAST[1] "double:2.25" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 2.25e0 loads as an xsd:double, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:frac');
+ECHO BOTH $IF $EQU $LAST[1] "double:2500.5" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 2500.5 loads as an xsd:double, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:expint');
+ECHO BOTH $IF $EQU $LAST[1] "integer:1500" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 1.5e3, no fraction, loads as the xsd:integer 1500, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:zero');
+ECHO BOTH $IF $EQU $LAST[1] "integer:2" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 2.0 loads as the xsd:integer 2, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:huge');
+ECHO BOTH $IF $EQU $LAST[1] "double:1e+21" "PASSED" "***FAILED";
+ECHO BOTH ": JSON-LD number 1e21 loads as an xsd:double, got " $LAST[1] "\n";
+
+select TJSONLD_NUM ('urn:tjsonld:arr');
+ECHO BOTH $IF $EQU $LAST[1] "double:0.5 integer:7" "PASSED" "***FAILED";
+ECHO BOTH ": an array [7, 0.5] loads an xsd:integer and an xsd:double, got " $LAST[1] "\n";
+
+SPARQL CLEAR GRAPH <urn:tjsonld:num>;

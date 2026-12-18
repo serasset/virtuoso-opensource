@@ -43,6 +43,7 @@
 #include "sqlintrp.h"
 #include "sqlparext.h"
 #include "sqlbif.h"
+#include "bif_graph.h"
 #include "arith.h"
 #include "security.h"
 #include "sqlpfn.h"
@@ -99,6 +100,7 @@ extern void qi_read_table_schema (query_instance_t * qi, char *read_tb);
 extern void ddl_rename_table_1 (query_instance_t * qi, char *old, char *new_name, caddr_t *err_ret);
 extern void bif_date_init (void);
 extern void bif_geo_init (void);
+extern void bif_vvec_init (void);
 extern void bif_file_init (void);
 extern void bif_explain_init (void);
 extern void bif_status_init (void);
@@ -2254,7 +2256,7 @@ bif_length (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   case DV_ARRAY_OF_LONG:
     return (box_num (len / sizeof (ptrlong)));
   case DV_ARRAY_OF_FLOAT:
-    return (box_num (len / sizeof (long)));
+    return (box_num (len / sizeof (float)));
   case DV_ARRAY_OF_DOUBLE:
     return (box_num (len / sizeof (double)));
   case DV_WIDE:
@@ -2544,7 +2546,7 @@ again:
     ((ptrlong *) arr)[inx] = unbox (it);
     break;
   case DV_ARRAY_OF_FLOAT:
-    if (((size_t) inx) >= len / sizeof (caddr_t))
+    if (((size_t) inx) >= len / sizeof (float))
       goto bs;
     ((float *) arr)[inx] = bif_float_arg (qst, args, idxcount + 1, "aset");
     break;
@@ -3407,6 +3409,9 @@ bif_trim (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 }
 
 #define DV_STRING_MAYBE_UTF8(a) (BF_UTF8 == box_flags(a) || BF_IRI == box_flags(a))
+/* a date or time literal keeps its typed lexical form through box_cast; a
+   duration is turned into its lexical string in the 1st loop below */
+#define RB_IS_DATE(a) (IS_DATE_DTP (DV_TYPE_OF (((rdf_box_t *)a)->rb_box)))
 
 /* Modified by AK 29-OCT-1997 to skip all NULL arguments (i.e.
    the result being exactly like they were empty strings "") */
@@ -3438,6 +3443,18 @@ bif_concat (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
           a = rb->rb_box;
           dtp1 = DV_TYPE_OF (a);
           is_rdf_box = 1;
+          if (RB_IS_DURATION (rb))
+            {
+              char dur[100];
+              if (0 <= rb_duration_snprintf (dur, sizeof (dur), rb->rb_type, rb->rb_box))
+                {
+                  if (NULL == cast_args)
+                    cast_args = dk_alloc_list_zero (n_args);
+                  a = cast_args[inx] = box_dv_short_string (dur);
+                  dtp1 = DV_STRING;
+                  is_rdf_box = 0;
+                }
+            }
         }
       switch (dtp1)
 	{
@@ -3481,8 +3498,10 @@ bif_concat (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 	{
 	  a = bif_arg_nochecks (qst, args, inx);
 	  dtp1 = DV_TYPE_OF (a);
-          if (DV_RDF == dtp1)
+          if (DV_RDF == dtp1 && !RB_IS_DATE(a))
             {
+              if (cast_args && DV_STRINGP (cast_args[inx]))
+                continue; /* duration lexical form, made in 1st loop */
               dtp1 = DV_TYPE_OF (((rdf_box_t *)a)->rb_box); /* completed in 1st loop */
               a = (((rdf_box_t *)a)->rb_box);
             }
@@ -3566,13 +3585,19 @@ bif_concat (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
       a = bif_arg_nochecks (qst, args, inx);
       dtp1 = DV_TYPE_OF (a);
       is_rdf_box = 0;
-      if (DV_RDF == dtp1)
+      if (DV_RDF == dtp1 && !RB_IS_DATE(a))
         {
           rdf_box_t *rb = (rdf_box_t *)a;
           /* completed in 1st loop */
           a = rb->rb_box;
           dtp1 = DV_TYPE_OF (a);
           is_rdf_box = 1;
+          if (cast_args && DV_STRINGP (cast_args[inx]))
+            { /* duration lexical form, made in 1st loop */
+              a = cast_args[inx];
+              dtp1 = DV_STRING;
+              is_rdf_box = 0;
+            }
         }
       switch (dtp1)
 	{
@@ -6920,7 +6945,11 @@ caddr_t
 bif_isvector (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 {
   caddr_t arg0 = bif_arg (qst, args, 0, "isvector");
-  return box_bool (DV_ARRAY_OF_POINTER == DV_TYPE_OF (arg0));
+  dtp_t dtp = DV_TYPE_OF (arg0);
+  /* vector(), fvector(), dvector() and lvector() all build vectors.  isarray is no
+     substitute here -- it is also true for a string, which is the whole point of this. */
+  return box_bool (DV_ARRAY_OF_POINTER == dtp || DV_ARRAY_OF_FLOAT == dtp
+      || DV_ARRAY_OF_DOUBLE == dtp || DV_ARRAY_OF_LONG == dtp);
 }
 
 caddr_t
@@ -8997,7 +9026,7 @@ caddr_t
 bif_fvector (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 {
   int len = BOX_ELEMENTS (args);
-  float *res = (float *) dk_alloc_box (len * sizeof (caddr_t),
+  float *res = (float *) dk_alloc_box (len * sizeof (float),
     DV_ARRAY_OF_FLOAT);
   int inx;
   for (inx = 0; inx < len; inx++)
@@ -10282,8 +10311,6 @@ bif_string_type (state_slot_t ** args, long *dtp, long *prec, long *scale, colla
 
 bif_type_t bt_string = { (bif_type_func_t) bif_string_type, 0, 0, 0};
 
-caddr_t string_to_dt_box (char * data);
-caddr_t string_to_time_dt_box (char * data);
 
 #define NUMCK(rc) \
   if (rc != NUMERIC_STS_SUCCESS) \
@@ -10341,6 +10368,12 @@ box_cast (caddr_t * qst, caddr_t data, ST * dtp, dtp_t arg_dtp)
 #endif
       data = rb->rb_box;
       arg_dtp = DV_TYPE_OF (data);
+      if (DV_STRING == dtp->type && RB_IS_DURATION (rb))
+        {
+          char temp[64];
+          if (0 <= rb_duration_snprintf (temp, sizeof (temp), rb->rb_type, data))
+            return box_dv_short_string (temp);
+        }
       switch (arg_dtp)
         {
         case DV_STRING:
@@ -10734,7 +10767,9 @@ do_datetime:
       switch (arg_dtp)
 	{
 	case DV_STRING:
-	  res = string_to_dt_box (data);
+	  res = string_to_dt_box_1 (data, &err);
+	  if (err)
+	    goto inner_error;
           break;
 	case DV_LONG_INT:
 	case DV_SHORT_INT:
@@ -10764,8 +10799,10 @@ do_datetime:
 	case DV_LONG_WIDE:
 	  {
 	    caddr_t narrow = box_wide_string_as_narrow (data, NULL, 0, qst ? QST_CHARSET (qst) : NULL);
-	    res = string_to_dt_box (narrow);
+	    res = string_to_dt_box_1 (narrow, &err);
 	    dk_free_box (narrow);
+	    if (err)
+	      goto inner_error;
             break;
 	  }
 	default:
@@ -10789,7 +10826,9 @@ do_time:
       switch (arg_dtp)
 	{
 	  case DV_SHORT_STRING:
-	      res = string_to_time_dt_box (data);
+	      res = string_to_time_dt_box_1 (data, &err);
+	      if (err)
+		goto inner_error;
 	      return res;
 	  case DV_DATETIME:
 	  case DV_TIMESTAMP:
@@ -10804,8 +10843,10 @@ do_time:
 	  case DV_LONG_WIDE:
 		{
 		  caddr_t narrow = box_wide_string_as_narrow (data, NULL, 0, qst ? QST_CHARSET (qst) : NULL);
-		  res = string_to_time_dt_box (narrow);
+		  res = string_to_time_dt_box_1 (narrow, &err);
 		  dk_free_box (narrow);
+		  if (err)
+		    goto inner_error;
 		  return res;
 		}
 
@@ -11100,6 +11141,8 @@ BIF_STUB (bif_stub_contains		, "contains"		)
 BIF_STUB (bif_stub_xpath_contains	, "xpath_contains"	)
 BIF_STUB (bif_stub_xquery_contains	, "xquery_contains"	)
 BIF_STUB (bif_stub_xcontains		, "xcontains"		)
+BIF_STUB (bif_stub_vector_search	, "vector_search"	)
+BIF_STUB (bif_stub_knn_similar	, "knnSimilar"	)
 
 
 caddr_t
@@ -11364,12 +11407,16 @@ bif_add_protected_sequence (caddr_t * qst, caddr_t * err_ret, state_slot_t ** ar
   NO_CADDR_T;
 }
 
+static int registry_name_is_protected (const caddr_t name);
+
 void
 check_sequence_grants (query_instance_t * qi, caddr_t name)
 {
   dbe_table_t * tbl = NULL;
   if (sec_bif_caller_is_dba (qi))
     return;
+  if (3 == registry_name_is_protected (name))
+    sqlr_new_error ("42000", "SR159:SECURITY", "Registry variable %.300s restricted to DBA group.", name);
   if (id_hash_get (dba_sequences, (caddr_t)&name))
     sqlr_new_error ("42000", "SR159:SECURITY", "Sequence %.300s restricted to DBA group.", name);
   tbl = sequence_auto_increment_of (name);
@@ -11377,6 +11424,7 @@ check_sequence_grants (query_instance_t * qi, caddr_t name)
     sqlr_new_error ("42000", "SR159:SECURITY", "No permission to write sequence %.300s with user ID %d, group ID %d", name, (int)(qi->qi_u_id), (int)(qi->qi_g_id));
 }
 
+/* 1: DBA writes with force, 2: not writable, 3: DBA only, reading included */
 static int registry_name_is_protected (const caddr_t name)
 {
   if (!strncmp (name, "__key__", 7))
@@ -11389,6 +11437,8 @@ static int registry_name_is_protected (const caddr_t name)
     return 1;
   if (!strcmp (name, "cl_host_map"))
     return 1;
+  if (!strncmp (name, "ONNX_API_KEY_", 13))
+    return 3;
   return 0;
 }
 
@@ -11690,6 +11740,7 @@ bif_registry_set (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
       if (2 == force)
         return (box_num (0));
       sqlr_new_error ("42000", "SR484", "Function registry_set() can not modify protected registry variable '%.300s'.", name);
+    case 3: break;
     }
   check_sequence_grants ((query_instance_t *)qst, name);
   IN_TXN;
@@ -11711,6 +11762,8 @@ bif_registry_get (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   caddr_t name = bif_string_arg (qst, args, 0, "registry_get");
   caddr_t dflt = BOX_ELEMENTS (args) > 1 ? bif_string_or_null_arg (qst, args, 1, "registry_get") : NULL;
 
+  if (3 == registry_name_is_protected (name) && !sec_bif_caller_is_dba ((query_instance_t *) qst))
+    return box_copy (dflt);
   IN_TXN;
   res = registry_get (name);
   LEAVE_TXN;
@@ -11727,7 +11780,7 @@ bif_registry_remove (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 {
   caddr_t res = NULL;
   caddr_t name = bif_string_arg (qst, args, 0, "registry_remove");
-  if (registry_name_is_protected (name))
+  if (registry_name_is_protected (name) && 3 != registry_name_is_protected (name))
     sqlr_new_error ("42000", "SR485", "Function registry_remove can not remove protected registry variable '%.300s'.", name);
   check_sequence_grants ((query_instance_t *)qst, name);
   IN_TXN;
@@ -13899,7 +13952,13 @@ type_lc_destroy (caddr_t box)
     lc_free (lc);
     ret[1] = NULL;
   }
-  if (qr)
+  if (ret[3])
+  {
+    shcompo_release ((shcompo_t *) ret[3]);
+    ret[3] = NULL;
+    ret[0] = NULL;
+  }
+  else if (qr)
   {
     qr_free (qr);
     ret[0] = NULL;
@@ -14053,15 +14112,13 @@ bif_exec (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
     }
   PROC_SAVE_PARENT;
   warnings = sql_warnings_save (NULL);
-  if (n_args < 8 || !ssl_is_settable (args[7]))
-    { /* no cursor for stored procedures */
-      if (max_rows_is_set)
-        cli->cli_resultset_max_rows = max_rows ? max_rows : -1;
-      if (n_args > 5 && ssl_is_settable (args[5]))
-	cli->cli_resultset_comp_ptr = (caddr_t *) &proc_comp;
-      if (n_args > 6 && ssl_is_settable (args[6]))
-	cli->cli_resultset_data_ptr = &proc_resultset;
-    }
+  /* also with a cursor: a statement that turns out not to be a select still returns its procedure result set, a select discards it */
+  if (max_rows_is_set)
+    cli->cli_resultset_max_rows = max_rows ? max_rows : -1;
+  if (n_args > 5 && ssl_is_settable (args[5]))
+    cli->cli_resultset_comp_ptr = (caddr_t *) &proc_comp;
+  if (n_args > 6 && ssl_is_settable (args[6]))
+    cli->cli_resultset_data_ptr = &proc_resultset;
   if (NULL != options)
     {
       caddr_t cache_b = get_keyword_ucase_int (options, "use_cache", NULL);
@@ -14157,13 +14214,16 @@ qr_set:
 	{
 	  if (ssl_is_settable (args[7]))
 	    {
-	      caddr_t *ret = (caddr_t *) dk_alloc_box (3 * sizeof (caddr_t), DV_EXEC_CURSOR);
+	      caddr_t *ret = (caddr_t *) dk_alloc_box (4 * sizeof (caddr_t), DV_EXEC_CURSOR);
 	      ret[0] = (caddr_t) qr;
 	      ret[1] = (caddr_t) lc;
 	      ret[2] = (caddr_t) (ptrlong) n_cols;
+	      /* a cached qr stays owned by its shcompo until exec_close */
+	      ret[3] = (caddr_t) shc;
 	      qst_set (qst, args[7], (caddr_t) ret);
 	      res = box_num (0);
 	      qr = NULL;
+	      shc = NULL;
 	      goto done;
 	    }
 	  else
@@ -14744,7 +14804,7 @@ bif_exec_next (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
     return bif_exec_error (qst, args,
 	srv_make_new_error ("22023", "SR079", "Too few arguments to exec_next(cursor, state, message, row)"), NULL, NULL, NULL);
 
-  if (DV_TYPE_OF (handle) != DV_EXEC_CURSOR || BOX_ELEMENTS(handle) != 3)
+  if (DV_TYPE_OF (handle) != DV_EXEC_CURSOR || BOX_ELEMENTS(handle) != 4)
     return bif_exec_error (qst, args,
 	srv_make_new_error ("22023", "SR080", "Parameter 4 is not a valid local exec handle"), NULL, NULL, NULL);
 
@@ -14758,6 +14818,13 @@ bif_exec_next (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
       lc->lc_error = NULL;
       if (err)
 	{
+	  client_connection_t *cli = ((query_instance_t *) qst)->qi_client;
+	  if (cli->cli_terminate_requested == CLI_RESULT)
+	    {
+	      cli->cli_terminate_requested = 0;
+	      cli->cli_anytime_timeout_orig = cli->cli_anytime_timeout = 0;
+	      cli->cli_anytime_started = 0;
+	    }
 	  return (bif_exec_error (qst, args, err, NULL, NULL, NULL));
 	}
       else
@@ -14787,7 +14854,7 @@ bif_exec_close (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   local_cursor_t *lc;
   query_t *qr;
 
-  if (DV_TYPE_OF (handle) != DV_EXEC_CURSOR || BOX_ELEMENTS(handle) != 3)
+  if (DV_TYPE_OF (handle) != DV_EXEC_CURSOR || BOX_ELEMENTS(handle) != 4)
     return bif_exec_error (qst, args,
 	srv_make_new_error ("22023", "SR081", "Parameter 1 is not a valid local exec handle"), NULL, NULL, NULL);
 
@@ -14797,8 +14864,14 @@ bif_exec_close (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   if (NULL != lc)
     lc_free (lc);
   handle[0] = NULL;
-  qr_free (qr);
   handle[1] = NULL;
+  if (NULL != handle[3])
+    {
+      shcompo_release ((shcompo_t *) handle[3]);
+      handle[3] = NULL;
+    }
+  else
+    qr_free (qr);
 
   return (NULL);
 }
@@ -15432,6 +15505,197 @@ bif_cache_get (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
 }
 
 
+/* GQL: the translation cache shared by every connection.
+
+   The GQL procedures keep the SPARQL a query translates to, keyed by the
+   query text, its graph and the way it was asked for.  Each connection has a
+   private cache in front of this one (a dictionary in a connection variable),
+   so this mutex is taken only on a private miss.  Values are boxed trees: a
+   SPARQL text, or a vector of it and the order of its parameters.
+
+   An entry is served to any connection that asks for its key, so only
+   DBA-owned code -- the GQL procedures -- may call these; a direct call from
+   any other user could publish SPARQL that a DBA's query would then run.
+
+   Bounded: at most GQL_SHAPE_CACHE_MAX_ENTRIES entries and
+   GQL_SHAPE_CACHE_MAX_BYTES of keys and values, and no entry over
+   GQL_SHAPE_CACHE_MAX_ENTRY_BYTES.  Reaching either bound clears the whole
+   cache; the queries after it translate again.  Keys are hashed and compared
+   as whole boxes (treehash), not as C strings.  A generation number,
+   advanced by every flush (property-graph DDL), is handed out with each
+   lookup and checked on publication, so a translation that began before a
+   flush is not stored after it. */
+
+#define GQL_SHAPE_CACHE_MAX_ENTRIES	2000
+#define GQL_SHAPE_CACHE_MAX_BYTES	(16 * 1024 * 1024)
+#define GQL_SHAPE_CACHE_MAX_ENTRY_BYTES	(64 * 1024)
+
+static id_hash_t * gql_shape_cache;
+static dk_mutex_t * gql_shape_cache_mtx;
+static boxint gql_shape_cache_generation = 1;
+static boxint gql_shape_cache_bytes;
+static boxint gql_shape_cache_hits;
+static boxint gql_shape_cache_misses;
+static boxint gql_shape_cache_puts;
+static boxint gql_shape_cache_evictions;
+static boxint gql_shape_cache_invalidations;
+
+/* Bytes held by a cached key or value: strings, numbers and vectors of them,
+   nested a few levels.  Anything deeper counts as too large to cache. */
+static size_t
+gql_shape_cache_tree_bytes (caddr_t x, int depth)
+{
+  size_t sz;
+  int inx;
+  if (!IS_BOX_POINTER (x))
+    return sizeof (caddr_t);
+  if (DV_ARRAY_OF_POINTER != DV_TYPE_OF (x))
+    return box_length (x);
+  if (depth > 4)
+    return GQL_SHAPE_CACHE_MAX_ENTRY_BYTES + 1;
+  sz = box_length (x);
+  DO_BOX (caddr_t, elt, inx, (caddr_t *) x)
+    {
+      sz += gql_shape_cache_tree_bytes (elt, depth + 1);
+    }
+  END_DO_BOX;
+  return sz;
+}
+
+static void
+gql_shape_cache_clear_unlocked (void)
+{
+  id_hash_iterator_t hit;
+  caddr_t *key;
+  caddr_t *value;
+  if (!gql_shape_cache)
+    return;
+  for (id_hash_iterator (&hit, gql_shape_cache);
+       hit_next (&hit, (char **) &key, (char **) &value); /* */)
+    {
+      dk_free_tree (*key);
+      dk_free_tree (*value);
+    }
+  id_hash_clear (gql_shape_cache);
+  gql_shape_cache_bytes = 0;
+}
+
+static caddr_t
+bif_gql_shape_cache_get (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
+{
+  caddr_t key, value = NULL;
+  caddr_t *place;
+  boxint generation;
+  sec_check_dba ((query_instance_t *) qst, "__gql_shape_cache_get");
+  key = bif_string_arg (qst, args, 0, "__gql_shape_cache_get");
+  mutex_enter (gql_shape_cache_mtx);
+  generation = gql_shape_cache_generation;
+  place = gql_shape_cache ? (caddr_t *) id_hash_get (gql_shape_cache, (caddr_t) &key) : NULL;
+  if (place)
+    {
+      gql_shape_cache_hits++;
+      value = box_copy_tree (*place);
+    }
+  else
+    gql_shape_cache_misses++;
+  mutex_leave (gql_shape_cache_mtx);
+  return list (2, box_num (generation), value ? value : NEW_DB_NULL);
+}
+
+/* Returns 1 if stored, 0 if refused: a stale generation, or an entry over
+   the per-entry bound. */
+static caddr_t
+bif_gql_shape_cache_put (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
+{
+  caddr_t key, value, key_copy, value_copy;
+  caddr_t *place;
+  boxint generation;
+  size_t entry_bytes;
+  int stored = 0;
+  sec_check_dba ((query_instance_t *) qst, "__gql_shape_cache_put");
+  key = bif_string_arg (qst, args, 0, "__gql_shape_cache_put");
+  value = bif_arg (qst, args, 1, "__gql_shape_cache_put");
+  generation = bif_long_arg (qst, args, 2, "__gql_shape_cache_put");
+  entry_bytes = gql_shape_cache_tree_bytes (key, 0) + gql_shape_cache_tree_bytes (value, 0);
+  if (entry_bytes > GQL_SHAPE_CACHE_MAX_ENTRY_BYTES)
+    return box_num (0);
+  value_copy = box_copy_tree (value);
+  mutex_enter (gql_shape_cache_mtx);
+  if (generation == gql_shape_cache_generation)
+    {
+      /* Made on first use, so a server that never runs GQL pays nothing.
+	 Fixed size: twice the entry bound keeps chains short with no rehash. */
+      if (!gql_shape_cache)
+	gql_shape_cache = id_hash_allocate (2 * GQL_SHAPE_CACHE_MAX_ENTRIES + 1,
+	    sizeof (caddr_t), sizeof (caddr_t), treehash, treehashcmp);
+      place = (caddr_t *) id_hash_get (gql_shape_cache, (caddr_t) &key);
+      if (place)
+	{
+	  gql_shape_cache_bytes -= gql_shape_cache_tree_bytes (*place, 0);
+	  dk_free_tree (*place);
+	  *place = value_copy;
+	  gql_shape_cache_bytes += gql_shape_cache_tree_bytes (value_copy, 0);
+	}
+      else
+	{
+	  if (gql_shape_cache->ht_count >= GQL_SHAPE_CACHE_MAX_ENTRIES
+	      || gql_shape_cache_bytes + entry_bytes > GQL_SHAPE_CACHE_MAX_BYTES)
+	    {
+	      gql_shape_cache_evictions += gql_shape_cache->ht_count;
+	      gql_shape_cache_clear_unlocked ();
+	    }
+	  key_copy = box_copy_tree (key);
+	  id_hash_set (gql_shape_cache, (caddr_t) &key_copy, (caddr_t) &value_copy);
+	  gql_shape_cache_bytes += entry_bytes;
+	}
+      value_copy = NULL;
+      gql_shape_cache_puts++;
+      stored = 1;
+    }
+  mutex_leave (gql_shape_cache_mtx);
+  dk_free_tree (value_copy);
+  return box_num (stored);
+}
+
+static caddr_t
+bif_gql_shape_cache_flush (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
+{
+  boxint generation;
+  sec_check_dba ((query_instance_t *) qst, "__gql_shape_cache_flush");
+  mutex_enter (gql_shape_cache_mtx);
+  if (gql_shape_cache)
+    gql_shape_cache_evictions += gql_shape_cache->ht_count;
+  gql_shape_cache_invalidations++;
+  generation = ++gql_shape_cache_generation;
+  gql_shape_cache_clear_unlocked ();
+  mutex_leave (gql_shape_cache_mtx);
+  return box_num (generation);
+}
+
+static caddr_t
+bif_gql_shape_cache_stats (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
+{
+  caddr_t result;
+  sec_check_dba ((query_instance_t *) qst, "__gql_shape_cache_stats");
+  mutex_enter (gql_shape_cache_mtx);
+  result = list (8, box_num (gql_shape_cache_hits), box_num (gql_shape_cache_misses),
+      box_num (gql_shape_cache_puts), box_num (gql_shape_cache_evictions),
+      box_num (gql_shape_cache_generation), box_num (gql_shape_cache ? gql_shape_cache->ht_count : 0),
+      box_num (gql_shape_cache_invalidations), box_num (gql_shape_cache_bytes));
+  mutex_leave (gql_shape_cache_mtx);
+  return result;
+}
+
+/* Read on every private-cache lookup, so without the mutex: an aligned word.
+   A flush racing with a lookup can at worst let that one request finish on
+   the generation it started with. */
+static caddr_t
+bif_gql_shape_cache_generation (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
+{
+  return box_num (gql_shape_cache_generation);
+}
+
+
 
 caddr_t
 bif_sqlo (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
@@ -15609,6 +15873,17 @@ fcache_init (void)
   fcache_mtx = mutex_allocate ();
   bif_define ("cache_set", bif_cache_set);
   bif_define ("cache_get", bif_cache_get);
+  gql_shape_cache_mtx = mutex_allocate ();
+  bif_define_ex ("__gql_shape_cache_get", bif_gql_shape_cache_get,
+      BMD_MIN_ARGCOUNT, 1, BMD_MAX_ARGCOUNT, 1, BMD_DONE);
+  bif_define_ex ("__gql_shape_cache_put", bif_gql_shape_cache_put,
+      BMD_RET_TYPE, &bt_integer, BMD_MIN_ARGCOUNT, 3, BMD_MAX_ARGCOUNT, 3, BMD_DONE);
+  bif_define_ex ("__gql_shape_cache_flush", bif_gql_shape_cache_flush,
+      BMD_RET_TYPE, &bt_integer, BMD_MIN_ARGCOUNT, 0, BMD_MAX_ARGCOUNT, 0, BMD_DONE);
+  bif_define_ex ("__gql_shape_cache_stats", bif_gql_shape_cache_stats,
+      BMD_MIN_ARGCOUNT, 0, BMD_MAX_ARGCOUNT, 0, BMD_DONE);
+  bif_define_ex ("__gql_shape_cache_generation", bif_gql_shape_cache_generation,
+      BMD_RET_TYPE, &bt_integer, BMD_MIN_ARGCOUNT, 0, BMD_MAX_ARGCOUNT, 0, BMD_DONE);
 }
 
 
@@ -17730,6 +18005,71 @@ rdf_star_tt_component_to_iid (caddr_t *qst, caddr_t val, iri_id_t *iid_ret, int 
   return 0;
 }
 
+static int
+rdf_star_tt_is_triple_iri_id (caddr_t *qst, caddr_t val)
+{
+  caddr_t iri;
+  int is_tt;
+  dtp_t dtp = DV_TYPE_OF (val);
+  if ((DV_IRI_ID != dtp) && (DV_IRI_ID_8 != dtp))
+    return 0;
+  iri = key_id_to_iri ((query_instance_t *) qst, unbox_iri_id (val));
+  if (NULL == iri)
+    return 0;
+  is_tt = ((box_length (iri) > strlen (RDF_STAR_NS)) &&
+    (0 == memcmp (iri, RDF_STAR_NS, strlen (RDF_STAR_NS))));
+  dk_free_tree (iri);
+  return is_tt;
+}
+
+static int
+rdf_star_tt_is_triple_node_term (caddr_t val)
+{
+  dtp_t dtp;
+  if (NULL == val)
+    return 0;
+  dtp = DV_TYPE_OF (val);
+  if (DV_ARRAY_OF_POINTER == dtp)
+    return 0;
+  if ((DV_STRING == dtp || DV_UNAME == dtp || DV_SHORT_STRING_SERIAL == dtp || DV_LONG_STRING == dtp) &&
+      box_length (val) > strlen (RDF_STAR_NS) &&
+      0 == memcmp (val, RDF_STAR_NS, strlen (RDF_STAR_NS)))
+    return 0;
+  if ((DV_IRI_ID == dtp) || (DV_IRI_ID_8 == dtp) || (DV_UNAME == dtp))
+    return 1;
+  if (DV_STRING == dtp)
+    {
+      if (!strncmp (val, "id:", 3))
+        return 1;
+      if (rdf_star_is_bnode_lex (val) || rdf_star_is_iri_lex (val))
+        return 1;
+    }
+  return 0;
+}
+
+static int
+rdf_star_tt_is_triple_predicate_term (caddr_t val)
+{
+  dtp_t dtp;
+  if (NULL == val)
+    return 0;
+  dtp = DV_TYPE_OF (val);
+  if ((DV_STRING == dtp || DV_UNAME == dtp || DV_SHORT_STRING_SERIAL == dtp || DV_LONG_STRING == dtp) &&
+      box_length (val) > strlen (RDF_STAR_NS) &&
+      0 == memcmp (val, RDF_STAR_NS, strlen (RDF_STAR_NS)))
+    return 0;
+  if ((DV_IRI_ID == dtp) || (DV_IRI_ID_8 == dtp) || (DV_UNAME == dtp))
+    return 1;
+  if (DV_STRING == dtp)
+    {
+      if (!strncmp (val, "id:", 3))
+        return 1;
+      if (rdf_star_is_iri_lex (val))
+        return 1;
+    }
+  return 0;
+}
+
 static caddr_t
 rdf_star_tt_iri_from_values_internal (caddr_t *qst, caddr_t s_val, caddr_t p_val, caddr_t o_val, int allow_legacy_fallback)
 {
@@ -17811,7 +18151,18 @@ bif_rdf_triple_impl (caddr_t * qst, caddr_t * err_ret, state_slot_t ** args)
   caddr_t s = bif_arg (qst, args, 0, "triple");
   caddr_t p = bif_arg (qst, args, 1, "triple");
   caddr_t o = bif_arg (qst, args, 2, "triple");
-  caddr_t result = list (3);
+  iri_id_t s_iid = 0, p_iid = 0;
+  caddr_t result;
+  if ((DV_DB_NULL == DV_TYPE_OF (s)) || (DV_DB_NULL == DV_TYPE_OF (p)) || (DV_DB_NULL == DV_TYPE_OF (o)))
+    return NEW_DB_NULL;
+  if (rdf_star_tt_is_triple_iri_id (qst, s) || rdf_star_tt_is_triple_iri_id (qst, p))
+    return NEW_DB_NULL;
+  if (!rdf_star_tt_is_triple_node_term (s) || !rdf_star_tt_is_triple_predicate_term (p))
+    return NEW_DB_NULL;
+  if (!rdf_star_tt_component_to_iid (qst, s, &s_iid, 1) ||
+      !rdf_star_tt_component_to_iid (qst, p, &p_iid, 1))
+    return NEW_DB_NULL;
+  result = list (3);
   /* TRIPLE(...) can be nested; use deep copies so nested array components
      have independent ownership and cannot be double-freed on statement teardown. */
   ((caddr_t *)result)[0] = box_copy_tree (s);
@@ -18453,6 +18804,8 @@ sql_bif_init (void)
   bif_define ("xpath_contains", bif_stub_xpath_contains);
   bif_define ("xquery_contains", bif_stub_xquery_contains);
   bif_define ("xcontains", bif_stub_xcontains);
+  bif_define ("vector_search", bif_stub_vector_search);
+  bif_define ("knnSimilar", bif_stub_knn_similar);
   bif_define_ex ("exists", bif_stub_exists, BMD_RET_TYPE, &bt_integer, BMD_DONE);
   st_varchar = (sql_tree_tmp *) list (3, DV_LONG_STRING, 0, 0);
   st_nvarchar = (sql_tree_tmp *) list (3, DV_WIDE, 0, 0);
@@ -18684,6 +19037,7 @@ bif_define ("je_heap_profile_active", bif_je_heap_profile_active);
 
   bif_date_init ();
   bif_geo_init ();
+  bif_vvec_init ();
   bif_file_init ();
   bif_status_init ();
   bif_explain_init ();
@@ -18696,6 +19050,7 @@ bif_define ("je_heap_profile_active", bif_je_heap_profile_active);
   bif_http_client_init ();
   bif_smtp_init ();
 #endif
+  bif_graph_init ();
 #ifdef _IMSG
   bif_pop3_init ();
   bif_imap_init ();

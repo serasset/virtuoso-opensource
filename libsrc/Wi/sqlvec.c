@@ -135,6 +135,7 @@ sqlg_new_vec_ssls (sql_comp_t * sc, data_source_t * qn)
   sc->sc_vec_new_ssls = NULL;
   if (IS_TS (qn) || IS_QN (qn, sort_read_input) || IS_QN (qn, chash_read_input) || IS_QN (qn, trans_node_input)
       || IS_QN (qn, query_frag_input) || IS_QN (qn, cl_fref_read_input) || IS_QN (qn, txs_input)
+      || IS_QN (qn, vvec_search_node_input)
       || IS_QN (qn, geo_node_input)
       || IS_QN (qn, remote_table_source_input)
       || IS_QN (qn, in_iter_input) || IS_QN (qn, rdf_inf_pre_input))
@@ -1703,6 +1704,8 @@ ssl_needs_ins_cast (state_slot_t * ssl, dbe_column_t * col)
 {
   if (ssl->ssl_is_callret || ssl->ssl_vary)
     return 1;
+  if (DV_DATE == col->col_sqt.sqt_dtp || DV_TIME == col->col_sqt.sqt_dtp)
+    return 1; /* the cast makes a date or a time of a datetime, also from a slot declared as one */
   if (DV_WIDE == col->col_sqt.sqt_dtp && (DV_ANY == ssl->ssl_dc_dtp && DV_WIDE == ssl->ssl_sqt.sqt_dtp))
     return 0;
   if (DV_STRING == col->col_sqt.sqt_dtp && (DV_ANY == ssl->ssl_dc_dtp && DV_STRING == ssl->ssl_sqt.sqt_dtp))
@@ -3335,6 +3338,8 @@ qn_vec_slots (sql_comp_t * sc, data_source_t * qn, dk_hash_t * res, dk_hash_t * 
 	      sethash ((void *) (ptrlong) org_shadowed, sc->sc_vec_ssl_shadow, (void *) sh);
 	  }
 	  END_DO_BOX;
+	  /* the target is read with the input, once per set of this node, so it is referenced the same way */
+	  ref_ssls (res, tn->tn_target);
 
 	  t_set_push (&sc->sc_vec_pred, (void *) tn);
 	  qn->src_sets = 0;	/* the sqs is transparent for the sets for the inner query */
@@ -3414,10 +3419,33 @@ qn_vec_slots (sql_comp_t * sc, data_source_t * qn, dk_hash_t * res, dk_hash_t * 
       REF_SSL (res, txs->txs_end_id);
       REF_SSL (res, txs->txs_ext_fti);
       REF_SSL (res, txs->txs_precision);
+      REF_SSL (res, txs->txs_fuzzy_algo);
+      REF_SSL (res, txs->txs_fuzzy_threshold);
+      REF_SSL (res, txs->txs_fuzzy_n);
+      REF_SSL (res, txs->txs_fuzzy_prefix);
       ASG_SSL (res, all_res, txs->txs_main_range_out);
       ASG_SSL (res, all_res, txs->txs_attr_range_out);
       ASG_SSL (res, all_res, txs->txs_score);
+      ASG_SSL (res, all_res, txs->txs_distance);
+      ASG_SSL (res, all_res, txs->txs_similarity);
       asg_vec_ssl_array (sc, res, all_res, txs->txs_offband);
+    }
+  else if (IS_QN (qn, vvec_search_node_input))
+    {
+      QNCAST (vvec_search_node_t, vsn, qn);
+      REF_SSL (res, vsn->vsn_query_vec);
+      REF_SSL (res, vsn->vsn_query_text);
+      REF_SSL (res, vsn->vsn_k);
+      REF_SSL (res, vsn->vsn_ef_search);
+      if (vsn->vsn_rdf && !vsn->vsn_is_driving)
+	{
+	  REF_SSL (all_res, vsn->vsn_ro_id);
+	  REF_SSL (res, vsn->vsn_ro_id);
+	}
+      else
+	ASG_SSL (res, all_res, vsn->vsn_pk_id);
+      ASG_SSL (res, all_res, vsn->vsn_distance);
+      ASG_SSL (res, all_res, vsn->vsn_similarity);
     }
   else if (IS_QN (qn, xn_input))
     {

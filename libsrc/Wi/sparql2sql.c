@@ -173,7 +173,7 @@ sparp_gp_trav_list_subquery_retval_names (sparp_t *sparp, SPART *curr, sparp_tra
           caddr_t name = NULL;
           switch (key)
             {
-            case OFFBAND_L: case SCORE_L: name = val->_.var.vname; break;
+            case OFFBAND_L: case SCORE_L: case DISTANCE_L: case SIMILARITY_L: name = val->_.var.vname; break;
             case T_STEP_L: name = val->_.alias.aname; break;
             }
           if (sparp_varname_is_nice_retval (sparp, name, env->names, env->include_hidden_triple_term_helpers))
@@ -746,6 +746,27 @@ sparp_remove_varname_from_set (dk_set_t *set_ptr, const char *vname)
 }
 
 static int
+sparp_triple_term_field_binds_varname (SPART *field, caddr_t vname)
+{
+  if ((NULL == field) || (NULL == vname))
+    return 0;
+  switch (SPART_TYPE (field))
+    {
+    case SPAR_VARIABLE:
+    case SPAR_BLANK_NODE_LABEL:
+      return ((NULL != field->_.var.vname) && !strcmp (field->_.var.vname, vname));
+    case SPAR_TRIPLE_TERM:
+      if (sparp_triple_term_field_binds_varname (field->_.triple_term.subject, vname))
+        return 1;
+      if (sparp_triple_term_field_binds_varname (field->_.triple_term.predicate, vname))
+        return 1;
+      return sparp_triple_term_field_binds_varname (field->_.triple_term.object, vname);
+    default:
+      return 0;
+    }
+}
+
+static int
 sparp_gp_member_binds_varname_locally (SPART *memb, caddr_t vname)
 {
   int fld_ctr;
@@ -756,9 +777,7 @@ sparp_gp_member_binds_varname_locally (SPART *memb, caddr_t vname)
     case SPAR_TRIPLE:
       for (fld_ctr = 0; fld_ctr < SPART_TRIPLE_FIELDS_COUNT; fld_ctr++)
         {
-          SPART *fld = memb->_.triple.tr_fields[fld_ctr];
-          if ((NULL != fld) && SPAR_IS_BLANK_OR_VAR (fld) &&
-            (NULL != fld->_.var.vname) && !strcmp (fld->_.var.vname, vname))
+          if (sparp_triple_term_field_binds_varname (memb->_.triple.tr_fields[fld_ctr], vname))
             return 1;
         }
       return 0;
@@ -790,6 +809,12 @@ sparp_gp_member_binds_varname_locally (SPART *memb, caddr_t vname)
                 return 1;
             }
           END_DO_BOX_FAST;
+        }
+      switch (memb->_.gp.subtype)
+        {
+        /* a column of a UNION branch must not be replaced by a triple-term BIND of another branch */
+        case 0: case WHERE_L: case UNION_L: case SPAR_UNION_WO_ALL: case OPTIONAL_L:
+          return sparp_gp_binds_varname_locally (memb, vname);
         }
       return 0;
     default:
@@ -1068,13 +1093,13 @@ sparp_gp_trav_cu_in_options (sparp_t *sparp, SPART *gp, SPART *curr, SPART **opt
       SPART *val = options[ctr-1];
       switch (key)
         {
-        case OFFBAND_L: case SCORE_L:
+        case OFFBAND_L: case SCORE_L: case DISTANCE_L: case SIMILARITY_L:
           {
             if (SPART_VARR_GLOBAL & val->_.var.rvr.rvrRestrictions)
-              spar_error (sparp, "Only plain variables can be used in OFFBAND_L or SCORE_L options, not parameters like ?%.50s", val->_.var.vname);
+              spar_error (sparp, "Only plain variables can be used in OFFBAND_L, SCORE_L, DISTANCE_L or SIMILARITY_L options, not parameters like ?%.50s", val->_.var.vname);
             sparp_equiv_get (sparp, gp, val, SPARP_EQUIV_INS_CLASS | SPARP_EQUIV_INS_VARIABLE | SPARP_EQUIV_ADD_GSPO_USE);
             if (!set_tabid)
-              spar_internal_error (sparp, "sparp_" "gp_trav_cu_in_options(): OFFBAND_L or SCORE_L not in triple");
+              spar_internal_error (sparp, "sparp_" "gp_trav_cu_in_options(): OFFBAND_L, SCORE_L, DISTANCE_L or SIMILARITY_L not in triple");
             val->_.var.tabid = curr->_.triple.tabid;
             break;
           }
@@ -1086,7 +1111,8 @@ sparp_gp_trav_cu_in_options (sparp_t *sparp, SPART *gp, SPART *curr, SPART **opt
           }
         case SAME_AS_L: case SAME_AS_O_L: case SAME_AS_P_L: case SAME_AS_S_L:  case SAME_AS_S_O_L:
         case GEO_L: case PRECISION_L:
-        case SCORE_LIMIT_L: case T_MIN_L: case T_MAX_L:
+        case SCORE_LIMIT_L: case DISTANCE_LIMIT_L: case T_MIN_L: case T_MAX_L:
+        case FUZZY_L: case FUZZY_THRESHOLD_L: case FUZZY_N_L: case FUZZY_PREFIX_L:
           {
             sparp_trav_state_t stss [SPARP_MAX_SYNTDEPTH+2];
             if (!IS_BOX_POINTER (val))
@@ -1123,6 +1149,9 @@ sparp_gp_trav_cu_in_options (sparp_t *sparp, SPART *gp, SPART *curr, SPART **opt
         }
     }
 }
+
+static void
+sparp_triple_term_field_cu (sparp_t *sparp, SPART *gp, SPART *field, SPART *triple, int field_idx);
 
 int
 sparp_gp_trav_cu_in_triples (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
@@ -1170,22 +1199,40 @@ ignore_retval_name: ;
     }
   for (fctr = 0; fctr < SPART_TRIPLE_FIELDS_COUNT; fctr++)
     {
-      SPART *fld = curr->_.triple.tr_fields[fctr];
-      sparp_equiv_t *eq;
-      switch (SPART_TYPE(fld))
-        {
-          case SPAR_VARIABLE: case SPAR_BLANK_NODE_LABEL: break;
-          default: continue;
-        }
       if (OPTIONAL_L == curr->_.triple.subtype)
         continue;
-      eq = sparp_equiv_get (sparp, gp, fld, SPARP_EQUIV_INS_CLASS | SPARP_EQUIV_INS_VARIABLE | SPARP_EQUIV_ADD_GSPO_USE);
-      fld->_.var.tabid = curr->_.triple.tabid;
-      sparp_equiv_tighten (sparp, eq, &(fld->_.var.rvr), ~0);
+      sparp_triple_term_field_cu (sparp, gp, curr->_.triple.tr_fields[fctr], curr, fctr);
     }
   if (NULL != curr->_.triple.options)
     sparp_gp_trav_cu_in_options (sparp, gp, curr, curr->_.triple.options, common_env);
   return SPAR_GPT_NODOWN;
+}
+
+static void
+sparp_triple_term_field_cu (sparp_t *sparp, SPART *gp, SPART *field, SPART *triple, int field_idx)
+{
+  sparp_equiv_t *eq;
+  if (NULL == field)
+    return;
+  switch (SPART_TYPE (field))
+    {
+    case SPAR_VARIABLE:
+    case SPAR_BLANK_NODE_LABEL:
+      eq = sparp_equiv_get (sparp, gp, field,
+        SPARP_EQUIV_INS_CLASS | SPARP_EQUIV_INS_VARIABLE |
+        ((SPART_VAR_OUTSIDE_TRIPLE == field_idx) ? SPARP_EQUIV_ADD_CONST_READ : SPARP_EQUIV_ADD_GSPO_USE));
+      field->_.var.tabid = (SPART_VAR_OUTSIDE_TRIPLE == field_idx) ? NULL : triple->_.triple.tabid;
+      field->_.var.tr_idx = field_idx;
+      sparp_equiv_tighten (sparp, eq, &(field->_.var.rvr), ~0);
+      return;
+    case SPAR_TRIPLE_TERM:
+      sparp_triple_term_field_cu (sparp, gp, field->_.triple_term.subject, triple, SPART_VAR_OUTSIDE_TRIPLE);
+      sparp_triple_term_field_cu (sparp, gp, field->_.triple_term.predicate, triple, SPART_VAR_OUTSIDE_TRIPLE);
+      sparp_triple_term_field_cu (sparp, gp, field->_.triple_term.object, triple, SPART_VAR_OUTSIDE_TRIPLE);
+      return;
+    default:
+      return;
+    }
 }
 
 int
@@ -1949,7 +1996,7 @@ int
 sparp_equiv_contains_t_io (sparp_t *sparp, sparp_equiv_t *eq)
 {
   int sub_ctr;
-  if ((0 != eq->e_pos1_t_in) || (0 != eq->e_pos1_t_in))
+  if ((0 != eq->e_pos1_t_in) || (0 != eq->e_pos1_t_out))
     return 1;
   DO_BOX_FAST_REV (ptrlong, sub_idx, sub_ctr, eq->e_subvalue_idxs)
     {
@@ -2618,6 +2665,19 @@ sparp_gp_trav_make_aliases_expn_subq (sparp_t *sparp, SPART *curr, sparp_trav_st
   return 0;
 }
 
+static int
+sparp_equiv_is_global (sparp_equiv_t *eq)
+{
+  int varname_ctr;
+  DO_BOX_FAST (caddr_t, vname, varname_ctr, eq->e_varnames)
+    {
+      if (SPART_VARNAME_IS_GLOB (vname))
+        return 1;
+    }
+  END_DO_BOX_FAST;
+  return 0;
+}
+
 int
 sparp_gp_trav_remove_unused_aliases (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
 {
@@ -2643,6 +2703,19 @@ sparp_gp_trav_remove_unused_aliases (sparp_t *sparp, SPART *curr, sparp_trav_sta
         (SPART_VARR_EXPORTED & eq->e_rvr.rvrRestrictions) ||
         eq->e_replaces_filter )
 	continue; /* Do not remove if in use */
+      /* an OPTIONAL that only reads the variable in its FILTER gets it from here, see sparp_dig_and_glue_loj_filter_for_eq ();
+         not a global (?:param), which every group reads as it is */
+      if (!sparp_equiv_is_global (eq))
+        {
+          for (sub_ctr = BOX_ELEMENTS_INT_0 (eq->e_subvalue_idxs); sub_ctr--; /* no step */)
+            {
+              sparp_equiv_t *sub_eq = SPARP_EQUIV(sparp, eq->e_subvalue_idxs[sub_ctr]);
+              if ((OPTIONAL_L == sub_eq->e_gp->_.gp.subtype) && (0 != sub_eq->e_const_reads) && !SPARP_EQ_IS_ASSIGNED_LOCALLY (sub_eq))
+                break;
+            }
+          if (0 <= sub_ctr)
+            continue;
+        }
       for (sub_ctr = BOX_ELEMENTS_INT_0 (eq->e_subvalue_idxs); sub_ctr--; /* no step */)
         {
           sparp_equiv_t *sub_eq = SPARP_EQUIV(sparp, eq->e_subvalue_idxs[sub_ctr]);
@@ -3928,6 +4001,8 @@ sparp_get_expn_rvr (sparp_t *sparp, SPART *tree, rdf_val_range_t *rvr_ret, int r
       return;
     case SPAR_BUILT_IN_CALL:
       memset (rvr_ret, 0, sizeof (rdf_val_range_t));
+      if (SPAR_BIF_TRIPLE == tree->_.builtin.btype)
+        rvr_ret->rvrRestrictions = SPART_VARR_IS_TRIPLE_TERM;
       return; /* !!!TBD */
     case SPAR_FUNCALL:
       {
@@ -3968,7 +4043,7 @@ sparp_get_expn_rvr (sparp_t *sparp, SPART *tree, rdf_val_range_t *rvr_ret, int r
       return;
     case SPAR_TRIPLE_TERM:
       memset (rvr_ret, 0, sizeof (rdf_val_range_t));
-      rvr_ret->rvrRestrictions = SPART_VARR_IS_IRI | SPART_VARR_NOT_NULL;
+      rvr_ret->rvrRestrictions = SPART_VARR_IS_IRI | SPART_VARR_NOT_NULL | SPART_VARR_IS_TRIPLE_TERM;
       return;
     }
   spar_internal_error (sparp, "sparp_" "get_expn_rvr(): unsupported type of expression");
@@ -3988,6 +4063,8 @@ sparp_cast_fv_dt_to_bool4way (ccaddr_t fv, ccaddr_t dt)
   return '?';
 }
 
+extern int32 sparql_strict_langstring_ebv;
+
 sparp_bool4way_t
 sparp_cast_rvr_to_bool4way (sparp_t *sparp, rdf_val_range_t *rvr)
 {
@@ -3997,12 +4074,12 @@ sparp_cast_rvr_to_bool4way (sparp_t *sparp, rdf_val_range_t *rvr)
     return '?';
   if (rvr->rvrRestrictions & SPART_VARR_IS_REF)
     return 'F'; /* proper EBV would be type error */
-  if (NULL != rvr->rvrLanguage)
-    return 'F'; /* proper EBV would be type error */
+  if ((NULL != rvr->rvrLanguage) && sparql_strict_langstring_ebv)
+    return 'U'; /* SPARQL 1.2 EBV of rdf:langString is type error */
   if (rvr->rvrRestrictions & SPART_VARR_FIXED)
     {
       ccaddr_t fv = SPAR_LIT_OR_QNAME_VAL ((SPART *)(rvr->rvrFixedValue));
-      ccaddr_t dt = rvr->rvrDatatype;
+      ccaddr_t dt = (NULL != rvr->rvrLanguage) ? NULL : rvr->rvrDatatype;
       return sparp_cast_fv_dt_to_bool4way (fv, dt);
     }
   return '?';
@@ -4021,7 +4098,11 @@ sparp_cast_var_or_lit_to_bool4way (sparp_t *sparp, SPART *tree)
       return 'F'; /* proper EBV would be type error */
     case SPAR_LIT:
       if (NULL != tree->_.lit.language)
-        return 'F'; /* proper EBV would be type error */
+        {
+          if (sparql_strict_langstring_ebv)
+            return 'U'; /* SPARQL 1.2 EBV of rdf:langString is type error */
+          return sparp_cast_fv_dt_to_bool4way (tree->_.lit.val, NULL);
+        }
       return sparp_cast_fv_dt_to_bool4way (tree->_.lit.val, tree->_.lit.datatype);
     }
   return '?';
@@ -4720,6 +4801,11 @@ spar_binv_is_convertible_to_filter (sparp_t *sparp, SPART *parent_gp, SPART *mem
   unsigned int hash_mod;
   eq = sparp_equiv_get_ro (sparp->sparp_sg->sg_equivs, sparp->sparp_sg->sg_equiv_count, parent_gp, (SPART *)(member_binv->_.binv.vars[0]->_.var.vname), SPARP_EQUIV_GET_NAMESAKES);
   if (NULL == eq)
+    return 0;
+  if ((UNION_L == parent_gp->_.gp.subtype) || (SPAR_UNION_WO_ALL == parent_gp->_.gp.subtype))
+    return 0;
+  /* a transitive subquery takes its T_IN / T_OUT values only from equalities, not from an IN filter */
+  if (sparp_equiv_contains_t_io (sparp, eq))
     return 0;
   {
     int memb_idx;
@@ -5535,6 +5621,17 @@ sparp_refresh_triple_cases (sparp_t *sparp, SPART **sources, SPART *triple)
   int graph_type;
   int required_source_type;
   old_cases_count = BOX_ELEMENTS_0 (triple->_.triple.tc_list);
+  if (triple->_.triple.ft_type == uname_bif_c_vector_search)
+    {
+      if (1 != old_cases_count)
+        {
+          triple->_.triple.tc_list = (triple_case_t **)t_list (1, tc_default);
+          mp_box_tag_modify (triple->_.triple.tc_list, DV_ARRAY_OF_LONG);
+        }
+      for (field_ctr = SPART_TRIPLE_FIELDS_COUNT; field_ctr--; /*no step*/)
+        triple->_.triple.native_formats[field_ctr] = qm_default_values[field_ctr]->qmvFormat;
+      return;
+    }
   if ((0 < old_cases_count) && (4 > old_cases_count))
     return;
   graph = triple->_.triple.tr_graph;
@@ -5668,8 +5765,12 @@ sparp_detach_conflicts (sparp_t *sparp, SPART *parent_gp)
           continue;
         case UNION_L: case SPAR_UNION_WO_ALL:
           if (0 == BOX_ELEMENTS_0 (memb->_.gp.members))
-            goto do_detach_memb; /* see below */
+            goto do_detach_or_zap; /* see below: a union without branches has no solutions, it is not {} */
           continue;
+        case VALUES_L:
+          if (0 == memb->_.gp.subquery->_.binv.rows_in_use)
+            goto do_detach_or_zap; /* see below: VALUES without rows has no solutions, but its variables are not NOT_NULL as they may be UNDEF */
+          /* no break */
         default:
           SPARP_FOREACH_GP_EQUIV (sparp, memb, eq_ctr, eq)
             {
@@ -6175,6 +6276,9 @@ sparp_gp_produce_nothing (sparp_t *sparp, SPART *curr)
       if (SPAR_GP == memb->type)
         sparp_gp_deprecate (sparp, memb, 1);
     }
+/* Without members the group would read as {}, that has one solution. The conflicts above say otherwise only while
+some variable of the group is used outside it, so with ASK, COUNT(*), EXISTS or MINUS nothing would say so. */
+  sparp_gp_attach_filter (sparp, curr, SPAR_MAKE_EBV_LITERAL (sparp, 0), 0, NULL);
 }
 
 int sparp_gp_trav_refresh_triple_cases (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
@@ -6233,6 +6337,8 @@ int sparp_gp_trav_multiqm_to_unions (sparp_t *sparp, SPART *curr, sparp_trav_sta
       if (memb->_.triple.ft_type)
         {
           int filt_ctr;
+          if (memb->_.triple.ft_type == uname_bif_c_vector_search)
+            goto skip_ft_filter_search;
           DO_BOX_FAST_REV (SPART *, filt, filt_ctr, curr->_.gp.filters)
             {
               if (NULL != spar_filter_is_freetext_or_rtree (sparp, filt, memb))
@@ -6246,6 +6352,7 @@ int sparp_gp_trav_multiqm_to_unions (sparp_t *sparp, SPART *curr, sparp_trav_sta
             spar_error (sparp, "optimizer can not process a combination of quad map patterns and free-text condition for variable ?%.200s",
               curr->_.triple.tr_object->_.var.vname );
         }
+skip_ft_filter_search:
       if (0 == tc_count)
         {
           if (!curr_is_union)
@@ -6505,6 +6612,89 @@ sparp_calc_importance_of_member (sparp_t *sparp, SPART *memb)
   return res;
 }
 
+/* a group with a call that gives another value each time must not be copied into each branch of a union */
+static int sparp_tree_is_nondeterministic (sparp_t *sparp, SPART *tree);
+
+static int
+sparp_gp_trav_nondet_expn_in (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
+{
+  bif_metadata_t *bmd = NULL;
+  switch (SPART_TYPE (curr))
+    {
+    case SPAR_BUILT_IN_CALL:
+      {
+        const sparp_bif_desc_t *sbd = sparp_bif_descs + curr->_.builtin.desc_ofs;
+        if (SPAR_BIF_BNODE == curr->_.builtin.btype)
+          break;
+        if ('B' == sbd->sbd_implementation)
+          {
+            char impl_name[100];
+            snprintf (impl_name, sizeof (impl_name), "rdf_%s_impl", sbd->sbd_name);
+            bmd = find_bif_metadata_by_raw_name (impl_name);
+          }
+        if ((NULL == bmd) || !bmd->bmd_no_fold)
+          return 0;
+        break;
+      }
+    case SPAR_FUNCALL:
+      if (strncmp (curr->_.funcall.qname, "bif:", 4))
+        return 0;
+      bmd = find_bif_metadata_by_raw_name (curr->_.funcall.qname + 4);
+      if ((NULL == bmd) || !bmd->bmd_no_fold)
+        return 0;
+      break;
+    default:
+      return 0;
+    }
+  ((int *)common_env)[0] = 1;
+  return SPAR_GPT_COMPLETED;
+}
+
+static int
+sparp_gp_trav_nondet_gp_in (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
+{
+  if ((SPAR_GP == SPART_TYPE (curr)) && (SELECT_L == curr->_.gp.subtype) && sparp_tree_is_nondeterministic (sparp, curr->_.gp.subquery))
+    {
+      ((int *)common_env)[0] = 1;
+      return SPAR_GPT_COMPLETED;
+    }
+  return 0;
+}
+
+static int
+sparp_gp_trav_nondet_expn_subq (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
+{
+  if (sparp_tree_is_nondeterministic (sparp, curr->_.gp.subquery))
+    {
+      ((int *)common_env)[0] = 1;
+      return SPAR_GPT_COMPLETED;
+    }
+  return 0;
+}
+
+static int
+sparp_tree_is_nondeterministic (sparp_t *sparp, SPART *tree)
+{
+  int res = 0;
+  SPART *top_pattern = tree;
+  sparp_gp_trav_suspend (sparp);
+  if (SPAR_REQ_TOP == SPART_TYPE (tree))
+    {
+      sparp_trav_out_clauses (sparp, tree, &res,
+        NULL, NULL,
+        sparp_gp_trav_nondet_expn_in, NULL, sparp_gp_trav_nondet_expn_subq,
+        NULL );
+      top_pattern = tree->_.req_top.pattern;
+    }
+  if (!res)
+    sparp_gp_trav (sparp, NULL /* unused */, top_pattern, &res,
+      sparp_gp_trav_nondet_gp_in, NULL,
+      sparp_gp_trav_nondet_expn_in, NULL, sparp_gp_trav_nondet_expn_subq,
+      NULL );
+  sparp_gp_trav_resume (sparp);
+  return res;
+}
+
 int
 sparp_find_index_of_most_important_union (sparp_t *sparp, SPART *parent_gp)
 {
@@ -6581,6 +6771,16 @@ sparp_gp_trav_union_of_joins_out (sparp_t *sparp, SPART *curr, sparp_trav_state_
             parent_len = BOX_ELEMENTS (parent->_.gp.members);
           if (2000 < (parent_len + case_count))
             return 0; /* This restricts the size of the resulting SQL statement */
+        }
+      if (!curr_had_one_member)
+        {
+          int memb_ctr;
+          DO_BOX_FAST (SPART *, memb, memb_ctr, curr->_.gp.members)
+            {
+              if ((memb_ctr != union_idx) && (SPAR_GP == SPART_TYPE (memb)) && sparp_tree_is_nondeterministic (sparp, memb))
+                return 0; /* The group is joined with the union once, not copied into each branch: see sparp_tree_is_nondeterministic() */
+            }
+          END_DO_BOX_FAST;
         }
       sparp_equiv_audit_all (sparp, 0);
       union_glued_filters_count = sub_union->_.gp.glued_filters_count;
@@ -7762,6 +7962,8 @@ sparp_gp_trav_add_graph_perm_read_filters (sparp_t *sparp, SPART *curr, sparp_tr
       SPART *gp_of_cache;
       if (SPAR_TRIPLE != memb->type)
         continue;
+      if (memb->_.triple.ft_type == uname_bif_c_vector_search)
+        continue;
       if (NULL != memb->_.triple.sinv_idx_and_qms[0])
         continue; /* New fix for reopened Bug 14737: No permission filters should be placed inside service invocations */
       g_expn = memb->_.triple.tr_graph;
@@ -8183,13 +8385,32 @@ sparp_some_retvals_should_wrap_distinct (sparp_t *sparp, SPART *tree)
   return 0;
 }
 
+/* External vars of \c sub, less those its group \c gp binds itself (e.g. a FILTER EXISTS var bound inside a SERVICE) */
+static void
+sparp_list_external_vars_of_sub (sparp_t *sparp, SPART *sub, SPART *gp, dk_set_t *set_ret)
+{
+  dk_set_t sub_externals = NULL;
+  sparp_list_external_vars (sparp, sub, &sub_externals);
+  DO_SET (caddr_t, vname, &sub_externals)
+    {
+      if ((NULL != gp) && (SPAR_GP == SPART_TYPE (gp)) && !SPART_VARNAME_IS_GLOB (vname))
+        {
+          sparp_equiv_t *eq = sparp_equiv_get (sparp, gp, (SPART *)vname, SPARP_EQUIV_GET_NAMESAKES);
+          if ((NULL != eq) && !((SPART_VARR_EXTERNAL | SPART_VARR_GLOBAL) & eq->e_rvr.rvrRestrictions))
+            continue;
+        }
+      t_set_push_new_string (set_ret, vname);
+    }
+  END_DO_SET ();
+}
+
 int
 sparp_gp_trav_list_external_vars_gp_in (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
 {
   if ((SPAR_GP == SPART_TYPE (curr)) && (SELECT_L == curr->_.gp.subtype))
     {
       sparp_gp_trav_suspend (sparp);
-      sparp_list_external_vars (sparp, curr->_.gp.subquery, common_env);
+      sparp_list_external_vars_of_sub (sparp, curr->_.gp.subquery, sts_this->sts_ancestor_gp, common_env);
       sparp_gp_trav_resume (sparp);
     }
   return 0;
@@ -8207,7 +8428,7 @@ int
 sparp_gp_trav_list_external_vars_expn_subq (sparp_t *sparp, SPART *curr, sparp_trav_state_t *sts_this, void *common_env)
 {
   sparp_gp_trav_suspend (sparp);
-  sparp_list_external_vars (sparp, curr->_.gp.subquery, common_env);
+  sparp_list_external_vars_of_sub (sparp, curr->_.gp.subquery, sts_this->sts_ancestor_gp, common_env);
   sparp_gp_trav_resume (sparp);
   return 0;
 }
